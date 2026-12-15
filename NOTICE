@@ -1,0 +1,25 @@
+Nvidia-nemotron-Parse-3.5-finetuning
+Copyright 2026 Tech Innovation Lab
+
+The code and documentation in this repository are licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository does not contain, and its licence does not cover, the components below. They are downloaded
+separately and remain under their own terms:
+
+- NVIDIA Nemotron 3.5 Parse (huggingface.co/nvidia/Nemotron-3.5-Parse): model weights, the DFlash2 drafter and the
+  nemotron_parse post-processing package, under the OpenMDW License 1.1; tokenizer under MIT (see that
+  repository's TOKENIZER_ATTRIBUTION.md and THIRD_PARTY_NOTICES.md). The scripts import nemotron_parse from the
+  downloaded model snapshot at runtime; it is not copied into this repository.
+- NVIDIA-NeMo/Nemotron Parse recipe (github.com/NVIDIA-NeMo/Nemotron): Apache-2.0, checked out separately at a pinned
+  commit. Its document scorers bundle GriTS (MIT) and TEDS (Apache-2.0).
+- NVIDIA's open Parse training data, streamed at runtime by parse_finetune/replay.py when replay is used:
+  nvidia/Synthetic-Tables-V1 and nvidia/OCR-Synthetic-Multilingual-v2 (Hugging Face), CC-BY-4.0. Credit them when
+  distributing a model trained with replay pages.
+- vllm_ext/rep_guard.py is an independent implementation, for vLLM's V2 logits-processor interface, of the
+  repetition-stop rule that NVIDIA ships with the model as RepetitionStopProcessor; it contains no NVIDIA code.
+- vLLM container image (vllm/vllm-openai): Apache-2.0.
+- Python packages installed by uv: beautifulsoup4 (MIT), httpx (BSD-3-Clause), Pillow (MIT-CMU),
+  pypdfium2 (Apache-2.0 or BSD-3-Clause; bundles PDFium, BSD-3-Clause), rapidfuzz (MIT), tokenizers (Apache-2.0).
+- LibreOffice (MPL-2.0), used as an external program to convert DOCX to PDF.
+- Training documents, ground truth, training targets and fine-tuned weights: kept locally and passed to the
+  scripts by path; not distributed with this repository.

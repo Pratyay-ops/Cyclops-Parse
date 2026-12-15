@@ -1,1 +1,296 @@
 # Nvidia-nemotron-Parse-3.5-finetuning
+
+Tooling to fine-tune [NVIDIA Nemotron 3.5 Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) (0.63B) on
+your own documents when your ground truth is a **section tree** (headings, body text, HTML tables), not page
+layouts. It renders pages exactly as a serving endpoint does, builds page-level training targets by correcting the
+base model's own output, trains with NVIDIA's [Nemotron Parse recipe](https://github.com/NVIDIA-NeMo/Nemotron/tree/main/docs/nemotron/parse)
+(NeMo AutoModel SFT), and scores models document by document.
+
+No documents, labels or weights are stored here: every script takes local paths.
+
+The parser reads one page at a time, so a paragraph or table that crosses a page break comes back in pieces and
+headings carry no level. A second, small **document structure model** reads all of a document's blocks at once and
+rebuilds the section tree:
+
+```mermaid
+flowchart LR
+    A[PDF / DOCX] --> B[render pages<br/>1664x2048 fit]
+    B --> C[Nemotron 3.5 Parse<br/>vLLM + DFlash2<br/>+ repetition guard]
+    C -->|blocks per page:<br/>class, box, text| D[document structure model<br/>block encoder + heading encoder]
+    D -->|drop / merge / parent| E[section tree<br/>headings, nested sections,<br/>joined paragraphs and tables]
+```
+
+## Using the released pipeline
+
+The release (document structure model, sentence encoder, repetition guard, results and a model card) is published
+separately on the Hugging Face Hub; the page parser is NVIDIA's unchanged Nemotron 3.5 Parse. See *Results* for why
+the fine-tuned parser is not the default (its weights are published on a separate branch of the release).
+
+```bash
+hf download nvidia/Nemotron-3.5-Parse --revision b2df0e5fcedd292f502e92255d5d3db5b8070685 --local-dir ./parse35
+hf download <owner>/<release repo> --local-dir ./release
+export WORK=/path/to/work VLLM_IMAGE=<vllm image with Nemotron Parse support>
+# 1. serve the parser with the repetition guard (vllm_ext/rep_guard.py) under the watchdog
+REP_GUARD=1 scripts/serve_vllm.sh ./parse35 parse 8201
+# 2. pages -> raw block strings (pages.jsonl rows: {split, doc_id, page, image}, images relative to WORK/data)
+uv run python -m parse_finetune.predict --work $WORK --url http://127.0.0.1:8201 --pages pages.jsonl \
+    --splits <split> --out preds.jsonl
+docker stop parse
+# 3. blocks -> one section tree per document (the `structure` extra adds torch and transformers)
+uv run python -m parse_finetune.docstruct blocks --model-dir ./parse35 --preds preds.jsonl --out blocks.jsonl
+uv run --extra structure python -m parse_finetune.docstruct_model embed --blocks blocks.jsonl \
+    --encoder ./release/docstruct/encoder --out emb.npz
+uv run --extra structure python -m parse_finetune.docstruct_model predict --blocks blocks.jsonl --emb emb.npz \
+    --model ./release/docstruct/docstruct.pt --out pred.jsonl
+uv run python -m parse_finetune.docstruct assemble --blocks blocks.jsonl --pred pred.jsonl --out-dir trees/
+```
+
+Each `trees/<doc>.json` is `{"section_objects": [{"heading", "content", "tables": [{"html_content"}], "children"}]}`,
+the same shape as the ground truth, so `evaluate.py` and `docstruct.py score` read it directly. The parser answers
+OpenAI-compatible chat requests with the default prompt
+`</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>`; serve it without `REP_GUARD=1`
+for plain vLLM behaviour.
+
+## What it fixes
+
+The base model emits one block per page element: `<x_..><y_..>content<x_..><y_..><class_..>`. On long structured
+documents (protocols, procedures, consent forms) its typical errors are labelling decisions on a single page:
+
+| Error | How the training targets correct it |
+|---|---|
+| Running headers and footers come back as body text | Blocks repeated in the top/bottom zones across pages, absent from the ground-truth body, become `Page-header` / `Page-footer` |
+| Headings are missed, or body lines are tagged as headings | Blocks matching a ground-truth heading become `Section-header`; headings the ground truth holds as body text become `Text` |
+| Table content differs from the ground truth, or a table is read as text | Table blocks take the ground-truth rows printed on that page (in the model's own LaTeX style); runs of text blocks made of one table's cells become a `Table` |
+
+Everything else keeps the base model's own text, boxes and reading order ("change only what is wrong"), which keeps
+the targets close to the model's own distribution.
+
+## Pinned versions
+
+| Component | Version |
+|---|---|
+| Base model | `nvidia/Nemotron-3.5-Parse`; weights identical at revisions `62cb1e4b` (recipe pin), `b2df0e5f`, `c06ae3d0` |
+| Recipe | `NVIDIA-NeMo/Nemotron` at `7d366d8be421f07cf68046e2c17364d9b2a82af6` (SFT: NeMo AutoModel 0.7.0) |
+| Serving | a vLLM image with native Nemotron Parse and DFlash2 support |
+| Python | 3.12, managed with [uv](https://docs.astral.sh/uv/) ≥ 0.12.12 |
+
+## Layout
+
+```
+parse_finetune/
+  pages.py        render DOCX/PDF to page images (fit to 1664x2048, like the endpoint) and read the text layer
+  predict.py      run a served model over pages and keep its raw output (resumable)
+  blocks.py       parse raw output into blocks and write blocks back as a target
+  groundtruth.py  read section-tree ground truth
+  tablefmt.py     HTML tables <-> grids <-> the model's LaTeX
+  labels.py       build page targets (label v0) from base output + ground truth
+  splits.py       write the recipe's train/monitor/test manifests
+  evaluate.py     score readers against the ground truth, per document, with bootstrap intervals
+  export.py       turn an SFT checkpoint into a folder vLLM serves like the base snapshot
+  nvidia.py       load NVIDIA's post-processing code and coordinate tokens from the model snapshot
+  replay.py       stream pages from NVIDIA's open Parse training data and mix them into a recipe dataset
+  forgetting.py   score models on held-out NVIDIA pages against the base model (forgetting gate)
+  speed.py        DFlash2 draft acceptance and page throughput of one prediction run
+  docstruct.py    document blocks, labels from section-tree ground truth, tree assembly, hierarchy metric
+  docstruct_model.py  the document structure model (train / predict) and a rule baseline
+vllm_ext/
+  rep_guard.py    vLLM logits processor that closes a block when its text starts to loop
+scripts/
+  gpu_watchdog.py       stop or pause guarded jobs before memory runs out or the GPU overheats
+  serve_vllm.sh         serve a model folder with vLLM in Docker, under the watchdog (REP_GUARD=1 adds the guard)
+  publish_dataset.sh    record a dataset folder's identity with the recipe
+  run_sft.sh            run the recipe's SFT stage under the watchdog
+  eval_checkpoint.sh    export, serve, predict and score one checkpoint against the base model
+  follow_checkpoints.sh copy checkpoints from training nodes and score each one as it lands
+tests/
+```
+
+## Dataset format
+
+A dataset folder with a `manifest.csv` (columns `split`, `doc_name`, `folder`, `source_ext`, `file_source`,
+`file_ground_truth`, optionally `client_group`, `file_rendered_pdf` and a `file_*_output` column with a reference
+reader's section tree) and, per document, the source file and a ground-truth JSON:
+
+```json
+{"section_objects": [{"section_id": "...", "heading": "...", "content": "plain text",
+  "tables": [{"html_content": "<table>...</table>"}], "children": [ ... ]}]}
+```
+
+## Setup
+
+```bash
+uv sync --extra dev                                 # this repository
+git clone https://github.com/NVIDIA-NeMo/Nemotron.git && cd Nemotron
+git checkout 7d366d8be421f07cf68046e2c17364d9b2a82af6
+uv sync --locked --python 3.12 && source .venv/bin/activate
+uv sync --locked --project src/nemotron/recipes/parse/stage1_sft
+nemotron parse sft --dry-run
+```
+
+Keep the work folder, the recipe checkout and the model snapshot outside this repository.
+
+## Pipeline
+
+```bash
+export DATASET=/path/to/dataset WORK=/path/to/work NEMOTRON=/path/to/Nemotron
+export MODEL=/path/to/hf/hub/models--nvidia--Nemotron-3.5-Parse/snapshots/<rev>
+export VLLM_IMAGE=<vllm image with Nemotron Parse support>
+
+# 1. render pages and text layers
+uv run python -m parse_finetune.pages --dataset $DATASET --work $WORK
+# 2. base predictions (server under the watchdog), then stop the server
+scripts/serve_vllm.sh $MODEL parse-ft-base 8201
+uv run python -m parse_finetune.predict --work $WORK --url http://127.0.0.1:8201 --out $WORK/preds/base.jsonl
+# 3. baseline scores
+uv run python -m parse_finetune.evaluate --dataset $DATASET --work $WORK --model-dir $MODEL \
+    --preds base=$WORK/preds/base.jsonl --splits validation,test --out $WORK/eval/E0
+# 4. training targets and the recipe's dataset folder
+uv run python -m parse_finetune.labels --dataset $DATASET --work $WORK --model-dir $MODEL \
+    --preds $WORK/preds/base.jsonl --out $WORK/data/labels_v0
+uv run python -m parse_finetune.splits --dataset $DATASET --work $WORK \
+    --labels $WORK/data/labels_v0/targets.jsonl --out $WORK/data/recipe/v0
+scripts/publish_dataset.sh $WORK/data/recipe/v0
+# 5. optional: replay pages from NVIDIA's open data (training pool, and a held-out pool from other shards)
+uv run python -m parse_finetune.replay fetch --model $MODEL --out $WORK/data/replay_train \
+    --take nvidia/Synthetic-Tables-V1:data/tables/tables-tables-00000.tar:50 ...
+uv run python -m parse_finetune.replay fetch --model $MODEL --out $WORK/data/replay_heldout \
+    --take nvidia/Synthetic-Tables-V1:data/tables/tables-tables-01800.tar:50 ...
+uv run python -m parse_finetune.forgetting pages --replay $WORK/data/replay_heldout --work $WORK \
+    --out $WORK/data/replay_heldout/pages.jsonl
+uv run python -m parse_finetune.replay mix --base $WORK/data/recipe/v0 --replay $WORK/data/replay_train \
+    --out $WORK/data/recipe/v0_replay --real-repeat 3 --replay-fraction 0.3 --max-char-run 29
+scripts/publish_dataset.sh $WORK/data/recipe/v0_replay
+# 6. SFT (see the recipe docs for overrides)
+MODEL=$MODEL scripts/run_sft.sh $WORK/data/recipe/v0_replay $WORK/runs/E1 \
+    training.step_scheduler.global_batch_size=8 training.step_scheduler.local_batch_size=2 \
+    training.dataloader.collate_fn.max_length=6144 training.validation_dataloader.collate_fn.max_length=6144 \
+    "training.freeze_config.freeze_modules=[{path: encoder.model_encoder}]"
+# 7. score checkpoints as they land (another node or this one), with the forgetting and speed records
+HELDOUT=$WORK/data/replay_heldout scripts/eval_checkpoint.sh $WORK/runs/E1/checkpoints/epoch_0_step_99 E1_s99
+```
+
+Notes:
+- **Prompt.** Targets and predictions use `</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>`,
+  the default of an Azure-Document-Intelligence-style endpoint. Train with the prompt your endpoint sends.
+- **Sequence length.** A fitted US-letter page costs 3,201 visual tokens, so the recipe's default `max_length` of
+  4,096 is too short for dense pages (its collator raises an error rather than skipping them). Use 6,144.
+- **Freezing the vision backbone.** AutoModel's `freeze_vision_tower` does not match this model's module names.
+  Use `"training.freeze_config.freeze_modules=[{path: encoder.model_encoder}]"` to freeze the RADIO backbone and
+  keep the adapter and decoder trainable (197M of 631M parameters train).
+- **Long runs.** Start `run_sft.sh` with `setsid nohup ... > run.log 2>&1 &`. The watchdog stops its job when it is
+  signalled, so a run started from a terminal or agent session ends when that session closes.
+- **Parallel runs.** The recipe CLI passes its config to the worker through a job folder named to the second, so
+  two launches in the same second would share one config. `run_sft.sh` holds a lock until its job folder exists,
+  so parallel launches are safe through it.
+- **Python headers.** Triton compiles a small C extension on the first training step. Without the system's
+  `python3-dev`, `run_sft.sh` uses the headers of a uv-managed CPython (`uv python install 3.12`).
+- **Pages without corrections.** A page whose label equals the base model's output is the model's own greedy
+  output. Training on many of them sharpens the model toward its own modes; `splits.py --changed-only` keeps only
+  corrected pages.
+- **Repetition loops.** Fine-tuned checkpoints loop on a few pages where the base model is already close to looping
+  (token-level repetition until the 9,000-token limit), even with DFlash2 off. `REP_GUARD=1` in `serve_vllm.sh`
+  loads `vllm_ext/rep_guard.py`, which applies the rule of NVIDIA's RepetitionStopProcessor through this vLLM's
+  V2 logits-processor interface: after more than `REP_GUARD_MAX` (30) copies of a 1-5-token n-gram, the next token
+  must be a coordinate, so the block closes. Score the base model with the same setting when comparing.
+- **Serving speed.** The DFlash2 drafter reads the target's hidden states and shares its embeddings, so it accepts
+  fewer draft tokens from a fine-tuned decoder. `speed.py` records acceptance and throughput for every evaluation;
+  compare runs back to back on the same node, since throughput drifts with what else the node is doing.
+- **One vLLM server per GPU.** At `GPU_MEMORY_UTILIZATION=0.10` on unified memory, a second server sees negative KV
+  cache space and fails to start; evaluate checkpoints one after another.
+
+## Document structure model
+
+Labels come from aligning each document's blocks to its ground-truth section tree: headings by fuzzy match of their
+numbering-free text (in document order, so a table of contents does not capture them), body blocks to the paragraph
+that contains them (two consecutive blocks inside one paragraph are a split), tables by shared cells, and the
+parent of each heading from the tree. `docstruct.py score` without `--pred` assembles documents from these labels,
+which gives the ceiling a perfect model would reach on top of the parser's blocks.
+
+The model (0.5M parameters, trains in under a minute on one GPU) has two levels: a transformer over all blocks
+(layout, class, numbering, text cues and a frozen multilingual sentence embedding) predicts each block's role and
+whether it continues the previous kept block, using explicit pair cues (page break, bottom/top position, sentence
+end, lowercase start, indent, column count, repeated header row); a second transformer over the headings scores
+each earlier heading as parent with numbering-prefix, depth, font-size, indent and bold cues. Assembly only lets a
+heading attach to a section that is still open, so the tree's reading order equals the page order.
+
+```bash
+uv run python -m parse_finetune.docstruct blocks --dataset $DATASET --work $WORK --model-dir $MODEL \
+    --preds $WORK/preds/base.jsonl --out $WORK/docstruct/blocks.jsonl
+uv run python -m parse_finetune.docstruct score --dataset $DATASET --blocks $WORK/docstruct/blocks.jsonl   # ceiling
+uv run --extra structure python -m parse_finetune.docstruct_model embed --blocks $WORK/docstruct/blocks.jsonl \
+    --encoder <sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 folder> --out $WORK/docstruct/emb.npz
+uv run --extra structure python -m parse_finetune.docstruct_model train --blocks $WORK/docstruct/blocks.jsonl \
+    --emb $WORK/docstruct/emb.npz --train-docs train_docs.txt --epochs 30 --out $WORK/docstruct/docstruct.pt
+```
+
+## Results
+
+From one run of this tooling on 209 English protocols, procedures, consent forms and process documents (50 with
+independently produced section-tree ground truth, 159 with approved ground truth from an incumbent pipeline; split
+train 50 / validation 79 / test 80). Scores are means over documents; Hierarchy is the F1 of headings that also sit
+under the right parent heading. "Reference" is the incumbent pipeline.
+
+**Test set, 80 documents, single run at the end**
+
+| | Text | Word F1 | Heading | Table | Hierarchy |
+|---|---|---|---|---|---|
+| Nemotron 3.5 Parse, flat page output (+ guard) | 0.941 | 0.965 | 0.823 | 0.916 | 0.480 |
+| + document structure model | 0.940 | 0.964 | **0.881** | **0.923** | **0.744** |
+| Fine-tuned parser + guard + structure model | 0.937 | 0.964 | 0.868 | 0.927 | 0.724 |
+| Ceiling (perfect structure decisions on the same blocks) | 0.946 | 0.967 | 0.988 | 0.924 | 0.933 |
+| Reference | 0.991 | 0.995 | 0.989 | 0.997 | 0.945 |
+
+**Independent ground truth, 50 documents, cross-validated** (each document scored by models trained without it)
+
+| | Text | Word F1 | Heading | Table | Hierarchy |
+|---|---|---|---|---|---|
+| Nemotron 3.5 Parse, flat page output | 0.873 | 0.895 | 0.830 | 0.661 | 0.480 |
+| + document structure model | 0.876 | 0.898 | **0.852** | 0.651 | **0.615** |
+| Fine-tuned parser (2 folds) + guard, flat | 0.879 | 0.898 | 0.834 | 0.653 | — |
+| Reference | 0.934 | 0.937 | 0.929 | 0.685 | 0.760 |
+
+What we learned:
+- **Fine-tuning the page parser barely helps** on documents labelled independently of the incumbent (all scores
+  within 1.3 points of the base model) and gains nothing on the test set; most of its validation gain was learning the
+  incumbent's labelling conventions. With 30% replay of NVIDIA's open data, general-document scores stay within about
+  1 point of the base model (without replay, tables fell 3.4 points); the final run still narrowly failed the 1-point
+  forgetting gate on tables and layout.
+- **Fine-tuned checkpoints loop on fragile pages** (token-level repetition to the token limit), even with
+  speculative decoding off. The repetition guard removes the loops for base and fine-tuned models at no throughput
+  cost.
+- **The page-at-a-time limit is the larger problem**: the document structure model lifts hierarchy by 13–26 points
+  and headings by 2–6 points while keeping the parser unchanged, so it brings no forgetting and no slowdown.
+- **Speed**: with the guard, the fine-tuned and base parsers run at the same throughput on one GB10 (1.23 vs 1.25
+  pages/s on long documents, 1.89 vs 1.89 on general pages, measured back to back).
+
+The released configuration is therefore NVIDIA's unchanged parser + the repetition guard + the document structure
+model; the fine-tuned parser weights are published separately as an experimental artefact.
+
+## Release gates
+
+| Gate | Measured by |
+|---|---|
+| Accuracy | `evaluate.py` on held-out documents, paired per document against the base model and the incumbent |
+| Forgetting | `forgetting.py` on held-out NVIDIA pages: no metric more than 1 point below the base model |
+| Output health | pages that hit the token limit, no more than the base model |
+| Speed | `speed.py`: draft acceptance and pages/s on the same pages as the base model |
+
+## GPU watchdog
+
+On unified-memory machines (GB10 / DGX Spark class) GPU allocations come out of system RAM, and running out can
+hang the machine. `scripts/gpu_watchdog.py` (stdlib only) guards a command it launches, existing process groups,
+or Docker containers. It never touches other processes.
+
+- Below `--warn-below-gib` (20) of available memory it logs a warning.
+- Below `--kill-below-gib` (12) it stops the guarded jobs: SIGTERM, then SIGKILL, or `docker stop` for containers.
+- At `--pause-at-c` (85 °C) it pauses them until the GPU cools to `--resume-at-c` (78 °C). MSI's guidance for
+  the EdgeXpert (GB10) is 67–78 °C under sustained load and at most 85 °C sustained before thermal throttling.
+  The GB10 exposes no power limit, so pausing is the only control. While paused, the watchdog re-sends the pause
+  every interval, so another guard on the same job cannot resume it early.
+- `--require-gib` refuses to start a job that would not fit.
+
+`serve_vllm.sh` and `run_sft.sh` always run under it.
+
+## Licence
+
+Apache-2.0 (see [LICENSE](LICENSE)). Third-party components and their licences are listed in [NOTICE](NOTICE).
