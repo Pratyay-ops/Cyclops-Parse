@@ -13,12 +13,41 @@ headings carry no level. A second, small **document structure model** reads all 
 rebuilds the section tree:
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
 flowchart LR
-    A[PDF / DOCX] --> B[render pages<br/>1664x2048 fit]
-    B --> C[Nemotron 3.5 Parse<br/>vLLM + DFlash2<br/>+ repetition guard]
-    C -->|blocks per page:<br/>class, box, text| D[document structure model<br/>block encoder + heading encoder]
-    D -->|drop / merge / parent| E[section tree<br/>headings, nested sections,<br/>joined paragraphs and tables]
+    A["📄 PDF / DOCX<br/>document"]:::io
+    subgraph PAGE["Page reading · one page at a time · GPU"]
+        direction TB
+        B["Render page<br/>fit to 1664×2048"]:::step
+        C["<b>Nemotron 3.5 Parse</b><br/>630.8M params · vLLM · BF16"]:::model
+        D["DFlash2 drafter<br/>89.3M · 32 draft tokens"]:::aux
+        G["Repetition guard<br/>vLLM logits processor"]:::new
+        B --> C
+        D -. "speculative decoding" .-> C
+        G -. "closes looping blocks" .-> C
+    end
+    subgraph DOC["Document structure · whole document at once"]
+        direction TB
+        E["Blocks<br/>class · box · text · page"]:::step
+        F["<b>Structure model</b><br/>0.54M params<br/>+ frozen encoder 117.7M"]:::new
+        H["role · merge · parent<br/>per block"]:::step
+        I["Assembly<br/>open-section stack"]:::step
+        E --> F --> H --> I
+    end
+    J["🌳 Section tree JSON<br/>nested headings · joined paragraphs<br/>merged tables · no running headers"]:::io
+    A --> B
+    C --> E
+    I --> J
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef step fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#1F2937
+    classDef model fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef aux fill:#E0E7FF,stroke:#6366F1,stroke-width:1px,color:#312E81
+    classDef new fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    style PAGE fill:#F8FAFC,stroke:#CBD5E1
+    style DOC fill:#F0FDF4,stroke:#86EFAC
 ```
+
+*Rendered: [docs/diagrams/pipeline.svg](docs/diagrams/pipeline.svg)*
 
 ## Using the released pipeline
 
@@ -131,6 +160,37 @@ Keep the work folder, the recipe checkout and the model snapshot outside this re
 
 ## Pipeline
 
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
+flowchart LR
+    DS["209 documents<br/>section-tree ground truth<br/>train 50 · val 79 · test 80"]:::data
+    RN["Render pages<br/>+ PDF text layer"]:::step
+    NP["Nemotron 3.5 Parse<br/>page predictions"]:::model
+    AL["Align blocks ↔ tree<br/>headings · paragraphs<br/>tables · parents"]:::step
+    LB["Block labels<br/>role · merge · parent"]:::data
+    TR["Train structure model<br/>5-fold CV · 30 epochs<br/>&lt; 1 min per fold"]:::train
+    OR["Oracle assembly<br/>= ceiling"]:::step
+    EV["Score per document<br/>text · words · headings<br/>tables · hierarchy"]:::eval
+    subgraph GATES["Release gates"]
+        direction TB
+        G1["Forgetting<br/>200 held-out NVIDIA pages"]:::gate
+        G2["Speed<br/>back-to-back throughput"]:::gate
+        G3["Single test run<br/>80 untouched documents"]:::gate
+    end
+    DS --> RN --> NP --> AL --> LB --> TR --> EV
+    AL --> OR --> EV
+    EV --> GATES
+    classDef data fill:#F3F4F6,stroke:#6B7280,color:#111827
+    classDef step fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef model fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef train fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef eval fill:#FEF3C7,stroke:#B45309,stroke-width:1.5px,color:#78350F
+    classDef gate fill:#FCE7F3,stroke:#BE185D,color:#831843
+    style GATES fill:#FDF2F8,stroke:#F9A8D4
+```
+
+*Rendered: [docs/diagrams/workflow.svg](docs/diagrams/workflow.svg)*
+
 ```bash
 export DATASET=/path/to/dataset WORK=/path/to/work NEMOTRON=/path/to/Nemotron
 export MODEL=/path/to/hf/hub/models--nvidia--Nemotron-3.5-Parse/snapshots/<rev>
@@ -199,6 +259,38 @@ Notes:
   cache space and fails to start; evaluate checkpoints one after another.
 
 ## Document structure model
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
+flowchart TB
+    subgraph IN["Per-block inputs · every block of the document"]
+        direction LR
+        x1["Class<br/>embedding · 16-d"]:::inp
+        x2["Layout<br/>box · page position · edge zone"]:::inp
+        x3["Cues<br/>numbering depth/kind · bold · case<br/>punctuation · length · table width"]:::inp
+        x4["Text<br/>MiniLM-L12 · 384-d · frozen"]:::inp
+    end
+    P["Projection → 128-d"]:::layer
+    BE["<b>Block encoder</b><br/>2-layer transformer · 4 heads<br/>windows of 1,024 blocks"]:::enc
+    R["<b>Role head</b><br/>drop · heading · body · table"]:::head
+    MH["<b>Merge head</b><br/>[h<sub>i</sub> ; h<sub>prev kept</sub>] + 16 pair cues<br/>page break · position · sentence end<br/>indent · column count · repeated header"]:::head
+    HE["<b>Heading encoder</b><br/>1-layer transformer<br/>over the document's headings"]:::enc
+    PP["<b>Parent pointer</b><br/>bilinear q·k + MLP(12 pair cues) vs root<br/>numbering prefix · depth · font size · indent · bold"]:::head
+    AS["Stack-constrained assembly<br/>→ section tree in page order"]:::out
+    x1 & x2 & x3 & x4 --> P --> BE
+    BE --> R
+    BE --> MH
+    BE -- "heading blocks" --> HE --> PP
+    R & MH & PP --> AS
+    classDef inp fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef layer fill:#F3F4F6,stroke:#6B7280,color:#111827
+    classDef enc fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef head fill:#FEF3C7,stroke:#B45309,stroke-width:1.5px,color:#78350F
+    classDef out fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    style IN fill:#F8FAFC,stroke:#CBD5E1
+```
+
+*Rendered: [docs/diagrams/structure_model.svg](docs/diagrams/structure_model.svg)*
 
 Labels come from aligning each document's blocks to its ground-truth section tree: headings by fuzzy match of their
 numbering-free text (in document order, so a table of contents does not capture them), body blocks to the paragraph
