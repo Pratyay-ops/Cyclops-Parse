@@ -5,8 +5,10 @@
 PDF: every page is sent to a running parser server (vLLM, OpenAI-compatible chat API, see scripts/serve_vllm.sh).
      The document structure model (a 3-seed ensemble) then reads all the page blocks at once and rebuilds the tree:
      running headers and footers dropped, paragraphs and tables split across pages joined, headings nested.
-DOCX: no page reading and no GPU. The native reader takes the text and tables from the file, and the DOCX heading
-     classifier with its depth rules builds the tree.
+DOCX: the native reader takes the text and tables from the file, and the DOCX heading classifier with its depth
+     rules builds the tree. When the release holds the classifier trained with the page route's heading cue and
+     LibreOffice (soffice) is installed, the file is also rendered to PDF and read like a PDF, and the headings that
+     route finds are a cue for the classifier (--docx-cue auto, the default; "off" reads DOCX with no GPU at all).
 
 Weights (--weights, or the PARSE_WEIGHTS environment variable): the release, as a local folder or a Hugging Face model
 repo id to download it from. A single-file release (parse_finetune.package: one model.safetensors holding the
@@ -23,6 +25,7 @@ import glob
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -110,8 +113,8 @@ async def read_pages(url: str, model: str, images: list[Path], concurrency: int)
         return list(await asyncio.gather(*(one(p) for p in images)))
 
 
-def pdf_tree(raws: list[str], doc_id: str, nvidia_dir: Path, weights: Path, work: Path) -> dict:
-    """Section tree from the parser's raw page outputs: blocks, embeddings, the structure ensemble, assembly."""
+def structure(raws: list[str], doc_id: str, nvidia_dir: Path, weights: Path, work: Path) -> tuple[list, dict | None]:
+    """The parser's raw page outputs as blocks, and the structure ensemble's role, merge and parent for each."""
     from parse_finetune import docstruct
     from parse_finetune import docstruct_model as dm
     blocks = []
@@ -121,7 +124,7 @@ def pdf_tree(raws: list[str], doc_id: str, nvidia_dir: Path, weights: Path, work
             b.update(docstruct.features_text(b))
         blocks.extend(page_list)
     if not blocks:
-        return docstruct.assemble([], [], [], [])
+        return [], None
     blocks_path, emb_path, pred_path = work / "blocks.jsonl", work / "emb.npz", work / "pred.jsonl"
     with open(blocks_path, "w") as fh:
         fh.write(json.dumps({"doc_id": doc_id, "split": "", "blocks": blocks}, ensure_ascii=False) + "\n")
@@ -129,21 +132,57 @@ def pdf_tree(raws: list[str], doc_id: str, nvidia_dir: Path, weights: Path, work
     dm.embed(SimpleNamespace(blocks=str(blocks_path), encoder=str(encoder), out=str(emb_path)))
     dm.predict(SimpleNamespace(blocks=str(blocks_path), emb=str(emb_path), model=checkpoints, docs=None,
                                out=str(pred_path), append=False, no_post=False))
-    pred = json.loads(pred_path.read_text().splitlines()[0])
+    return blocks, json.loads(pred_path.read_text().splitlines()[0])
+
+
+def pdf_tree(raws: list[str], doc_id: str, nvidia_dir: Path, weights: Path, work: Path) -> dict:
+    """Section tree from the parser's raw page outputs: blocks, embeddings, the structure ensemble, assembly."""
+    from parse_finetune import docstruct
+    blocks, pred = structure(raws, doc_id, nvidia_dir, weights, work)
+    if pred is None:
+        return docstruct.assemble([], [], [], [])
     return docstruct.assemble(blocks, pred["role"], pred["merge"], pred["parent"])
 
 
-def docx_tree(path: Path, weights: Path) -> dict:
-    """Section tree from a DOCX file: no page reading, no GPU."""
+def wants_docx_cue(mode: str, weights: Path) -> bool:
+    if mode == "off" or not (package.is_release(weights) and package.has_docx_cue(weights)):
+        if mode == "on":
+            raise SystemExit("--docx-cue on: the release has no DOCX classifier trained with the cue")
+        return False
+    if shutil.which("soffice") is None:
+        if mode == "on":
+            raise SystemExit("--docx-cue on needs LibreOffice (soffice) to render DOCX files")
+        return False
+    return True
+
+
+def docx_cue_keys(path: Path, args, weights: Path, nvidia_dir: Path) -> set[str]:
+    """Render the DOCX to PDF, read it like a PDF and return the heading keys the page route finds."""
+    from parse_finetune.groundtruth import heading_key
+    from parse_finetune.pages import convert_docx
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        pdf = work / f"{path.stem}.pdf"
+        convert_docx(path, pdf, work / "lo_profile")
+        raws = asyncio.run(read_pages(args.url, args.model, render_pages(pdf, work), args.concurrency))
+        blocks, pred = structure(raws, path.stem, nvidia_dir, weights, work)
+    if pred is None:
+        return set()
+    return {k for b, role in zip(blocks, pred["role"]) if role == "heading" and (k := heading_key(b["text"]))}
+
+
+def docx_tree(path: Path, weights: Path, cue_keys: set[str] | None = None) -> dict:
+    """Section tree from a DOCX file; cue_keys (the page route's heading keys) select the cue-trained classifier."""
     from parse_finetune import docx_reader as dr
     items = dr.read_items(path)
     if not items:
         return dr.assemble([], [], [])
     if package.is_release(weights):
-        model = package.load_docx(weights)   # trees read as arrays: no pickle
+        model = package.load_docx(weights, cue=cue_keys is not None)   # trees read as arrays: no pickle
     else:
         model = dr.DocxModel.load(str(weights / "docx" / "docx_reader.pkl"))
-    is_head, depth = model.predict(dr.features(items, None), items)
+        cue_keys = cue_keys if getattr(model, "uses_visual", False) else None
+    is_head, depth = model.predict(dr.features(items, cue_keys), items)
     return dr.assemble(items, is_head, depth)
 
 
@@ -157,7 +196,15 @@ def convert(path: Path, out_dir: Path, args, weights: Path, nvidia_dir: Path | N
             raws = asyncio.run(read_pages(args.url, args.model, images, args.concurrency))
             tree = pdf_tree(raws, path.stem, nvidia_dir, weights, work)
     elif suffix == ".docx":
-        tree = docx_tree(path, weights)
+        keys = None
+        if getattr(args, "use_docx_cue", False):
+            try:
+                keys = docx_cue_keys(path, args, weights, nvidia_dir)
+            except Exception as exc:  # the cue is optional in auto mode: any failure falls back
+                if args.docx_cue == "on":
+                    raise
+                print(f"{path}: page route unavailable ({exc}); reading without the heading cue", file=sys.stderr)
+        tree = docx_tree(path, weights, keys)
     else:
         raise ValueError(f"{path}: only .pdf and .docx are supported")
     out.write_text(json.dumps(tree, ensure_ascii=False, indent=1))
@@ -174,11 +221,16 @@ def main() -> None:
     ap.add_argument("--weights", help="release folder or Hugging Face repo id (default: $PARSE_WEIGHTS)")
     ap.add_argument("--nvidia-dir", help="NVIDIA Nemotron 3.5 Parse snapshot for the post-processing code "
                                          "(default: the single-file release itself, else download it)")
+    ap.add_argument("--docx-cue", choices=("auto", "on", "off"), default="auto",
+                    help="DOCX: also read the rendered file with the parser for a heading cue (auto: when the release "
+                         "has the cue classifier and LibreOffice is installed)")
     args = ap.parse_args()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     weights = resolve_weights(args.weights)
-    needs_parser = any(Path(f).suffix.lower() == ".pdf" for f in args.files)
+    has_docx = any(Path(f).suffix.lower() == ".docx" for f in args.files)
+    args.use_docx_cue = has_docx and wants_docx_cue(args.docx_cue, weights)
+    needs_parser = args.use_docx_cue or any(Path(f).suffix.lower() == ".pdf" for f in args.files)
     nvidia_dir = resolve_nvidia(args.nvidia_dir, weights) if needs_parser else None
     failed = 0
     for f in args.files:

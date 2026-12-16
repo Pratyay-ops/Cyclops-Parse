@@ -63,3 +63,19 @@ def test_convert_rejects_other_formats(tmp_path):
 
 def test_pdf_without_pages_gives_empty_tree(tmp_path):
     assert pdf_tree([], "empty", tmp_path, tmp_path, tmp_path) == {"section_objects": []}
+
+
+def test_docx_cue_is_off_without_a_cue_release(tmp_path):
+    from parse_finetune.document import wants_docx_cue
+    assert not wants_docx_cue("auto", tmp_path)      # not a single-file release: read DOCX natively
+    assert not wants_docx_cue("off", tmp_path)
+    with pytest.raises(SystemExit, match="no DOCX classifier trained with the cue"):
+        wants_docx_cue("on", tmp_path)
+
+
+def test_cue_marks_paragraphs_matching_the_page_routes_headings():
+    from parse_finetune import docx_reader as dr
+    items = [{"kind": "para", "text": t} for t in ("3.1 Study Objectives", "Objectives of the trial are listed.", "")]
+    items.append({"kind": "table", "text": "Study Objectives"})
+    assert dr.cued(items, {"study objectives"}) == [True, False, False, False]   # numbering ignored, tables never
+    assert dr.cued(items, set()) == [False] * 4

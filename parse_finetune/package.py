@@ -2,9 +2,9 @@
 and the DOCX heading classifier, in a single model.safetensors.
 
   python -m parse_finetune.package pack --parser PARSER_DIR --docstruct a.pt b.pt c.pt --encoder ENCODER_DIR \
-      --docx docx_reader.pkl --out RELEASE_DIR [--drafter DFLASH2_DIR]
+      --docx docx_reader.pkl [--docx-cue docx_reader_cue.pkl] --out RELEASE_DIR [--drafter DFLASH2_DIR]
   python -m parse_finetune.package check RELEASE_DIR --parser PARSER_DIR --docstruct a.pt b.pt c.pt \
-      --encoder ENCODER_DIR --docx docx_reader.pkl        # reload every part and compare it with its source
+      --encoder ENCODER_DIR --docx docx_reader.pkl [--docx-cue ...]   # reload every part, compare with its source
   python -m parse_finetune.package serving RELEASE_DIR --out PARSER_DIR   # parser-only folder for stock vLLM
 
 Layout of RELEASE_DIR/model.safetensors:
@@ -12,6 +12,8 @@ Layout of RELEASE_DIR/model.safetensors:
   docstruct.seed<i>.<name>            the document structure models (an ensemble of seeds)
   docstruct.encoder.<name>            their frozen sentence encoder
   docx.head.<array>, docx.depth.<array>   the DOCX classifier's gradient-boosted trees as flat arrays (no pickle)
+  docxcue.head.<array>, ...           optional: the DOCX classifier trained with the page route's heading cue, used
+                                      when a DOCX file can also be rendered and read by the parser
 The file's metadata records the structure models' input sizes and the classifier's threshold and depth mode. The
 parser's config, tokenizer, NVIDIA code and licence files are copied next to it (NVIDIA's model card as
 BASE_MODEL_CARD.md); the encoder's config and tokenizer go to RELEASE_DIR/encoder/. The optional DFlash2 drafter is
@@ -26,7 +28,8 @@ import numpy as np
 
 WEIGHTS = "model.safetensors"
 FORMAT = "parse-release/1"
-OUR_PREFIXES = ("docstruct.", "docx.")
+OUR_PREFIXES = ("docstruct.", "docx.", "docxcue.")
+DOCX_PARTS = {False: "docx", True: "docxcue"}   # keyed by: trained with the page route's heading cue
 ENCODER = "docstruct.encoder."
 # besides the weights (model.safetensors or an exported fine-tune's shards): the shard index would send vLLM to files
 # the release does not have, and serving_source.json (export.py) records local paths
@@ -103,6 +106,7 @@ class PackedDocxModel:
 
     def __init__(self, head: TreeEnsemble, depth: TreeEnsemble, threshold: float, depth_mode: str):
         self.head, self.depth, self.threshold, self.depth_mode = head, depth, threshold, depth_mode
+        self.uses_visual = False   # set by load_docx for the classifier trained with the page route's cue
 
     def predict(self, X, items: list[dict]) -> tuple[list[int], list[int]]:
         from .docx_reader import rule_depths
@@ -131,7 +135,8 @@ def parser_tensors(parser: Path) -> dict:
     return tensors
 
 
-def pack(parser: Path, docstruct: list[Path], encoder: Path, docx: Path, out: Path, drafter: Path | None = None):
+def pack(parser: Path, docstruct: list[Path], encoder: Path, docx: Path, out: Path, drafter: Path | None = None,
+         docx_cue: Path | None = None):
     import torch
     from safetensors.torch import load_file, save_file
 
@@ -151,12 +156,18 @@ def pack(parser: Path, docstruct: list[Path], encoder: Path, docx: Path, out: Pa
         meta[f"docstruct.seed{i}.n_num"], meta[f"docstruct.seed{i}.d_emb"] = str(ck["n_num"]), str(ck["d_emb"])
     for k, v in load_file(str(encoder / WEIGHTS)).items():
         tensors[ENCODER + k] = v
-    model = DocxModel.load(docx)
-    for name in ("head", "depth"):
-        for k, v in trees_to_arrays(getattr(model, name)).items():
-            tensors[f"docx.{name}.{k}"] = torch.from_numpy(np.ascontiguousarray(v))
-    meta.update({"docx.threshold": repr(float(model.threshold)), "docx.depth_mode": getattr(model, "depth_mode", "rules"),
-                 "docx.n_features": str(model.head.n_features_in_)})
+    for prefix, path in (("docx", docx), ("docxcue", docx_cue)):
+        if path is None:
+            continue
+        model = DocxModel.load(path)
+        if model.uses_visual != (prefix == "docxcue"):
+            raise ValueError(f"{path}: {'needs' if prefix == 'docxcue' else 'must not use'} the page route's cue")
+        for name in ("head", "depth"):
+            for k, v in trees_to_arrays(getattr(model, name)).items():
+                tensors[f"{prefix}.{name}.{k}"] = torch.from_numpy(np.ascontiguousarray(v))
+        meta.update({f"{prefix}.threshold": repr(float(model.threshold)),
+                     f"{prefix}.depth_mode": getattr(model, "depth_mode", "rules"),
+                     f"{prefix}.n_features": str(model.head.n_features_in_)})
     save_file(tensors, str(out / WEIGHTS), metadata=meta)
     for p in parser.iterdir():
         if p.name in PARSER_SKIP or p.suffix == ".safetensors":
@@ -181,13 +192,25 @@ def is_release(folder: Path) -> bool:
         return (f.metadata() or {}).get("format") == FORMAT
 
 
-def load_docx(release: Path) -> PackedDocxModel:
+def has_docx_cue(release: Path) -> bool:
     from safetensors import safe_open
     with safe_open(str(release / WEIGHTS), "np") as f:
+        return "docxcue.threshold" in (f.metadata() or {})
+
+
+def load_docx(release: Path, cue: bool = False) -> PackedDocxModel:
+    """The DOCX classifier; cue=True: the one trained with the page route's heading cue (see has_docx_cue)."""
+    from safetensors import safe_open
+    prefix = DOCX_PARTS[cue]
+    with safe_open(str(release / WEIGHTS), "np") as f:
         meta, keys = f.metadata(), list(f.keys())
+        if f"{prefix}.threshold" not in meta:
+            raise KeyError(f"{release / WEIGHTS} has no {prefix} classifier")
         parts = {name: TreeEnsemble({k.split(".", 2)[2]: f.get_tensor(k) for k in keys
-                                     if k.startswith(f"docx.{name}.")}) for name in ("head", "depth")}
-    return PackedDocxModel(parts["head"], parts["depth"], float(meta["docx.threshold"]), meta["docx.depth_mode"])
+                                     if k.startswith(f"{prefix}.{name}.")}) for name in ("head", "depth")}
+    model = PackedDocxModel(parts["head"], parts["depth"], float(meta[f"{prefix}.threshold"]), meta[f"{prefix}.depth_mode"])
+    model.uses_visual = cue
+    return model
 
 
 def unpack_structure(release: Path, cache: Path) -> tuple[Path, list[Path]]:
@@ -240,7 +263,8 @@ def serving_folder(release: Path, out: Path) -> Path:
 
 
 # ------------------------------------------------------------------------------------------------ check
-def check(release: Path, parser: Path, docstruct: list[Path], encoder: Path, docx: Path) -> list[str]:
+def check(release: Path, parser: Path, docstruct: list[Path], encoder: Path, docx: Path,
+          docx_cue: Path | None = None) -> list[str]:
     """Every part read back from the release equals its source; the trees give scikit-learn's probabilities."""
     import tempfile
 
@@ -267,14 +291,19 @@ def check(release: Path, parser: Path, docstruct: list[Path], encoder: Path, doc
             if (a["n_num"], a["d_emb"]) != (b["n_num"], b["d_emb"]) or any(
                     not torch.equal(v, b["state"][k]) for k, v in a["state"].items()):
                 problems.append(f"structure model {path.name} differs")
-    original, packed = DocxModel.load(docx), load_docx(release)
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(500, original.head.n_features_in_))
-    X[rng.random(X.shape) < 0.05] = np.nan
-    for name in ("head", "depth"):
-        diff = np.abs(getattr(original, name).predict_proba(X) - getattr(packed, name).predict_proba(X)).max()
-        if diff > 1e-9:
-            problems.append(f"docx {name} probabilities differ by {diff:.2e}")
+    if docx_cue is None and has_docx_cue(release):
+        problems.append("the release holds a cue DOCX classifier that was not checked (give --docx-cue)")
+    for cue, path in ((False, docx), (True, docx_cue)):
+        if path is None:
+            continue
+        original, packed = DocxModel.load(path), load_docx(release, cue)
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(500, original.head.n_features_in_))
+        X[rng.random(X.shape) < 0.05] = np.nan
+        for name in ("head", "depth"):
+            diff = np.abs(getattr(original, name).predict_proba(X) - getattr(packed, name).predict_proba(X)).max()
+            if diff > 1e-9:
+                problems.append(f"{DOCX_PARTS[cue]} {name} probabilities differ by {diff:.2e}")
     return problems
 
 
@@ -289,6 +318,7 @@ def main() -> None:
         p.add_argument("--docstruct", required=True, nargs="+", help="structure model checkpoints (seeds)")
         p.add_argument("--encoder", required=True, help="the structure models' sentence encoder folder")
         p.add_argument("--docx", required=True, help="DOCX classifier (docx_reader.py train output)")
+        p.add_argument("--docx-cue", help="optional DOCX classifier trained with the page route's heading cue")
         if name == "pack":
             p.add_argument("--out", required=True)
             p.add_argument("--drafter", help="optional DFlash2 drafter folder, copied as dflash2/")
@@ -300,12 +330,13 @@ def main() -> None:
         print(serving_folder(Path(args.release), Path(args.out)))
         return
     common = (Path(args.parser), [Path(p) for p in args.docstruct], Path(args.encoder), Path(args.docx))
+    cue = Path(args.docx_cue) if args.docx_cue else None
     if args.cmd == "pack":
-        meta = pack(*common, Path(args.out), Path(args.drafter) if args.drafter else None)
+        meta = pack(*common, Path(args.out), Path(args.drafter) if args.drafter else None, cue)
         print(f"packed {meta['parser.tensors']} parser tensors, {meta['docstruct.seeds']} structure models, the "
               f"encoder and the DOCX classifier -> {Path(args.out) / WEIGHTS}")
     else:
-        problems = check(Path(args.release), *common)
+        problems = check(Path(args.release), *common, cue)
         print("\n".join(problems) if problems else "every part matches its source")
         sys.exit(1 if problems else 0)
 

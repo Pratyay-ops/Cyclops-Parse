@@ -53,6 +53,12 @@ def parts(tmp_path):
     docx.depth.set_params(max_iter=20)
     docx.fit([(np.nan_to_num(X), y, np.digitize(np.nan_to_num(X[:, 2]), [-1, 0, 1]))])
     docx.save(tmp_path / "docx.pkl")
+    cue = DocxModel()
+    cue.head.set_params(max_iter=15)
+    cue.depth.set_params(max_iter=15)
+    cue.fit([(np.nan_to_num(X), 1 - y, np.digitize(np.nan_to_num(X[:, 3]), [-1, 0, 1]))])
+    cue.uses_visual = True
+    cue.save(tmp_path / "docx_cue.pkl")
     return parser, seeds, encoder, tmp_path / "docx.pkl"
 
 
@@ -108,3 +114,26 @@ def test_pack_reads_an_exported_fine_tune(parts, tmp_path):
     assert not list(release.glob("model-0000*")) and not (release / "model.safetensors.index.json").exists()
     assert not (release / "serving_source.json").exists()
     assert package.check(release, parser, seeds, encoder, docx) == []
+
+
+def test_release_can_hold_the_cue_classifier_too(parts, tmp_path):
+    parser, seeds, encoder, docx = parts
+    cue = tmp_path / "docx_cue.pkl"
+    plain = tmp_path / "plain"
+    package.pack(parser, seeds, encoder, docx, plain)
+    assert not package.has_docx_cue(plain)
+    with pytest.raises(KeyError):
+        package.load_docx(plain, cue=True)
+    release = tmp_path / "release"
+    package.pack(parser, seeds, encoder, docx, release, docx_cue=cue)
+    assert package.has_docx_cue(release)
+    assert package.check(release, parser, seeds, encoder, docx, cue) == []
+    assert package.check(release, parser, seeds, encoder, docx) == [
+        "the release holds a cue DOCX classifier that was not checked (give --docx-cue)"]
+    X, _ = data(n=50, d=73, seed=4)
+    for flag, path in ((False, docx), (True, cue)):
+        packed, original = package.load_docx(release, cue=flag), DocxModel.load(path)
+        assert packed.uses_visual is flag
+        assert np.abs(packed.head.predict_proba(X) - original.head.predict_proba(X)).max() < 1e-9
+    with pytest.raises(ValueError, match="needs the page route"):
+        package.pack(parser, seeds, encoder, docx, tmp_path / "wrong", docx_cue=docx)   # a no-cue model as the cue one
