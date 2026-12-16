@@ -1605,6 +1605,7 @@ dependencies = [
     { name = "pypdfium2" },
     { name = "rapidfuzz", version = "3.14.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "rapidfuzz", version = "3.14.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "safetensors" },
     { name = "tokenizers" },
 ]
 
@@ -1636,6 +1637,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "python-docx", marker = "extra == 'docx'", specifier = ">=1.1" },
     { name = "rapidfuzz", specifier = ">=3.9" },
+    { name = "safetensors", specifier = ">=0.4" },
     { name = "scikit-learn", marker = "extra == 'docx'", specifier = ">=1.4" },
     { name = "tokenizers", specifier = ">=0.20" },
     { name = "torch", marker = "extra == 'structure'", specifier = ">=2.4" },

@@ -73,7 +73,7 @@ assembly for PDFs, and the native reader for DOCX files.
 
 ```bash
 uv sync --extra structure --extra docx
-export PARSE_WEIGHTS=<owner>/<release repo>          # or a local folder holding docstruct/ and docx/
+export PARSE_WEIGHTS=<owner>/<release repo>          # or a local release folder (either layout)
 
 # DOCX only: no GPU, no parser server
 uv run parse-document a.docx b.docx --out-dir trees/
@@ -87,8 +87,33 @@ uv run parse-document report.pdf protocol.docx --out-dir trees/ --url http://127
 
 PDF pages are sent to the server 8 at a time (`--concurrency`). Without `--nvidia-dir` the launcher downloads only
 the parser's post-processing code from the pinned NVIDIA revision. A file that fails is reported and the rest go on;
-the exit code is 1 if any file failed. The DOCX classifier is stored as a Python pickle, which runs code when loaded:
-point `--weights` only at a release you trust.
+the exit code is 1 if any file failed. In the older release layout the DOCX classifier is a Python pickle, which runs
+code when loaded: point `--weights` only at a release you trust. The single-file layout below has no pickle.
+
+### Single-file release
+
+`parse_finetune.package` puts the whole model in one `model.safetensors`: the parser's tensors under their own names,
+the structure models (`docstruct.seed<i>.*`), their sentence encoder (`docstruct.encoder.*`) and the DOCX classifier's
+gradient-boosted trees as flat arrays (`docx.head.*`, `docx.depth.*`), with the parser's config, tokenizer, code and
+licence files beside it. `check` reads every part back and compares it with its source; the trees give
+scikit-learn's own probabilities.
+
+```bash
+uv run --extra structure --extra docx python -m parse_finetune.package pack --parser ./parse35 \
+    --docstruct docstruct.pt docstruct_seed2.pt docstruct_seed3.pt --encoder ./encoder --docx docx_reader.pkl \
+    --out ./release
+uv run --extra structure --extra docx python -m parse_finetune.package check ./release --parser ./parse35 \
+    --docstruct docstruct.pt docstruct_seed2.pt docstruct_seed3.pt --encoder ./encoder --docx docx_reader.pkl
+
+# vLLM's Nemotron Parse loader refuses tensors it does not know, so serve a parser-only copy of the file
+uv run --extra structure python -m parse_finetune.package serving ./release --out ./release-parser
+REP_GUARD=1 scripts/serve_vllm.sh ./release-parser parse 8201
+uv run parse-document report.pdf protocol.docx --out-dir trees/ --weights ./release
+```
+
+The launcher reads the DOCX classifier from the file directly and unpacks the structure models once into
+`$PARSE_CACHE` (default `~/.cache/parse-document`); the parser's post-processing code comes from the release folder.
+On the test documents the single file gives the same section trees as the separate files.
 
 <details>
 <summary>The same steps one by one (for batch runs over a work folder)</summary>
@@ -155,6 +180,7 @@ the targets close to the model's own distribution.
 ```
 parse_finetune/
   document.py     the launcher: PDF/DOCX files in, one section tree each out (`parse-document`)
+  package.py      the single-file release: pack, check, and the parser-only folder vLLM serves
   pages.py        render DOCX/PDF to page images (fit to 1664x2048, like the endpoint) and read the text layer
   predict.py      run a served model over pages and keep its raw output (resumable)
   blocks.py       parse raw output into blocks and write blocks back as a target

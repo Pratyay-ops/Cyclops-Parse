@@ -8,14 +8,19 @@ PDF: every page is sent to a running parser server (vLLM, OpenAI-compatible chat
 DOCX: no page reading and no GPU. The native reader takes the text and tables from the file, and the DOCX heading
      classifier with its depth rules builds the tree.
 
-Weights (--weights, or the PARSE_WEIGHTS environment variable): the release with the trained layers, as a local
-folder holding docstruct/ and docx/, or a Hugging Face model repo id to download it from.
-The parser's post-processing code comes from the NVIDIA snapshot (--nvidia-dir; downloaded on first use, pinned).
+Weights (--weights, or the PARSE_WEIGHTS environment variable): the release, as a local folder or a Hugging Face model
+repo id to download it from. A single-file release (parse_finetune.package: one model.safetensors holding the
+parser, the structure models, their encoder and the DOCX classifier) is read directly; the structure models are
+unpacked once into a cache (PARSE_CACHE, default ~/.cache/parse-document). The older layout (docstruct/ and docx/
+folders) still works. The parser's post-processing code comes from a single-file release itself, else from the NVIDIA
+snapshot (--nvidia-dir; downloaded on first use, pinned). The parser server for PDFs serves the folder written by
+`python -m parse_finetune.package serving RELEASE --out DIR`.
 Each output is <out-dir>/<file stem>.json, in the same format as the ground-truth section trees.
 """
 import argparse
 import asyncio
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -23,28 +28,52 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+from parse_finetune import package
+
 NVIDIA_REPO = "nvidia/Nemotron-3.5-Parse"                       # post-processing code and tokenizer of the parser
 NVIDIA_REVISION = "b2df0e5fcedd292f502e92255d5d3db5b8070685"    # the revision the structure models were trained on
 DEFAULT_URL = "http://127.0.0.1:8201"
+RELEASE_FILES = [package.WEIGHTS, "encoder/*", "nemotron_parse/*", "*.py", "*.json", "*.jinja",   # single file
+                 "docstruct/*", "docstruct/encoder/*", "docx/*"]                                  # older layout
 
 
 def resolve_weights(arg: str | None) -> Path:
-    """A local release folder as given, or a Hub repo id downloaded (only the trained layers)."""
+    """A local release folder as given, or a Hub repo id downloaded (without the optional drafter)."""
     arg = arg or os.environ.get("PARSE_WEIGHTS")
     if not arg:
         raise SystemExit("give --weights (a release folder or Hugging Face repo id) or set PARSE_WEIGHTS")
     if Path(arg).exists():
         return Path(arg)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(arg, allow_patterns=["docstruct/*", "docstruct/encoder/*", "docx/*"]))
+    return Path(snapshot_download(arg, allow_patterns=RELEASE_FILES))
 
 
-def resolve_nvidia(arg: str | None) -> Path:
+def resolve_nvidia(arg: str | None, weights: Path) -> Path:
     if arg:
         return Path(arg)
+    if package.is_release(weights) and (weights / "nemotron_parse").is_dir():
+        return weights   # a single-file release carries the parser's own code
     from huggingface_hub import snapshot_download
     return Path(snapshot_download(NVIDIA_REPO, revision=NVIDIA_REVISION,
                                   allow_patterns=["nemotron_parse/*", "*.py", "*.json", "*.jinja"]))
+
+
+def cache_dir(release: Path) -> Path:
+    """Per-release cache folder, keyed by the weights file's path, size and modification time."""
+    st = (release / package.WEIGHTS).stat()
+    key = hashlib.sha256(f"{(release / package.WEIGHTS).resolve()}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+    return Path(os.environ.get("PARSE_CACHE", Path.home() / ".cache" / "parse-document")) / key[:16]
+
+
+def structure_files(weights: Path) -> tuple[Path, list[str]]:
+    """The structure models' encoder folder and checkpoints, from either release layout."""
+    if package.is_release(weights):
+        enc, seeds = package.unpack_structure(weights, cache_dir(weights))
+        return enc, [str(s) for s in seeds]
+    checkpoints = sorted(glob.glob(str(weights / "docstruct" / "docstruct*.pt")))
+    if not checkpoints:
+        raise FileNotFoundError(f"no structure checkpoints in {weights / 'docstruct'}")
+    return weights / "docstruct" / "encoder", checkpoints
 
 
 def render_pages(pdf: Path, out_dir: Path) -> list[Path]:
@@ -96,11 +125,8 @@ def pdf_tree(raws: list[str], doc_id: str, nvidia_dir: Path, weights: Path, work
     blocks_path, emb_path, pred_path = work / "blocks.jsonl", work / "emb.npz", work / "pred.jsonl"
     with open(blocks_path, "w") as fh:
         fh.write(json.dumps({"doc_id": doc_id, "split": "", "blocks": blocks}, ensure_ascii=False) + "\n")
-    dm.embed(SimpleNamespace(blocks=str(blocks_path), encoder=str(weights / "docstruct" / "encoder"),
-                             out=str(emb_path)))
-    checkpoints = sorted(glob.glob(str(weights / "docstruct" / "docstruct*.pt")))
-    if not checkpoints:
-        raise FileNotFoundError(f"no structure checkpoints in {weights / 'docstruct'}")
+    encoder, checkpoints = structure_files(weights)
+    dm.embed(SimpleNamespace(blocks=str(blocks_path), encoder=str(encoder), out=str(emb_path)))
     dm.predict(SimpleNamespace(blocks=str(blocks_path), emb=str(emb_path), model=checkpoints, docs=None,
                                out=str(pred_path), append=False, no_post=False))
     pred = json.loads(pred_path.read_text().splitlines()[0])
@@ -113,7 +139,10 @@ def docx_tree(path: Path, weights: Path) -> dict:
     items = dr.read_items(path)
     if not items:
         return dr.assemble([], [], [])
-    model = dr.DocxModel.load(str(weights / "docx" / "docx_reader.pkl"))
+    if package.is_release(weights):
+        model = package.load_docx(weights)   # trees read as arrays: no pickle
+    else:
+        model = dr.DocxModel.load(str(weights / "docx" / "docx_reader.pkl"))
     is_head, depth = model.predict(dr.features(items, None), items)
     return dr.assemble(items, is_head, depth)
 
@@ -142,15 +171,15 @@ def main() -> None:
     ap.add_argument("--url", default=DEFAULT_URL, help="parser server for PDFs (vLLM, scripts/serve_vllm.sh)")
     ap.add_argument("--model", default="parse", help="served model name on that server")
     ap.add_argument("--concurrency", type=int, default=8, help="pages sent to the parser at once")
-    ap.add_argument("--weights", help="release folder with docstruct/ and docx/, or a Hugging Face repo id "
-                                      "(default: $PARSE_WEIGHTS)")
-    ap.add_argument("--nvidia-dir", help="local NVIDIA Nemotron 3.5 Parse snapshot (default: download it)")
+    ap.add_argument("--weights", help="release folder or Hugging Face repo id (default: $PARSE_WEIGHTS)")
+    ap.add_argument("--nvidia-dir", help="NVIDIA Nemotron 3.5 Parse snapshot for the post-processing code "
+                                         "(default: the single-file release itself, else download it)")
     args = ap.parse_args()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     weights = resolve_weights(args.weights)
     needs_parser = any(Path(f).suffix.lower() == ".pdf" for f in args.files)
-    nvidia_dir = resolve_nvidia(args.nvidia_dir) if needs_parser else None
+    nvidia_dir = resolve_nvidia(args.nvidia_dir, weights) if needs_parser else None
     failed = 0
     for f in args.files:
         try:
