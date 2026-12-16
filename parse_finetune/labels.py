@@ -244,14 +244,15 @@ def table_is_text(base_keys: Counter, gt_cell_keys: Counter, gt_body_key: str) -
 
 
 def rows_as_text(b: Block, grid: list[list[dict]]) -> list[Block]:
-    """One Text block per non-empty row, in the words the model read, each taking its share of the table's box."""
+    """One Text block in the table's box, one line per non-empty row, in the words the model read.
+
+    A block per row would teach long runs of near-identical short blocks stacked down the page, a shape the
+    fine-tuned model can fall into a loop on (repeating one block at the bottom of the page)."""
     lines = [" ".join(c["text"] for c in row if c["text"]) for row in grid]
     lines = [line for line in lines if line.strip()]
     if not lines:
         return [b]
-    h = (b.y1 - b.y0) / len(lines)
-    return [Block(b.x0, b.y0 + i * h, b.x1, b.y0 + (i + 1) * h, line, "Text", b.changes + ["Table->Text"])
-            for i, line in enumerate(lines)]
+    return [Block(b.x0, b.y0, b.x1, b.y1, "\n".join(lines), "Text", b.changes + ["Table->Text"])]
 
 
 def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_tokens, gt_body_key, model_dir,
@@ -260,7 +261,7 @@ def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_toke
     without one no table content is replaced, since a ground-truth row is only written into a page's target when
     its words are printed on that page. Turning a 'table' into text keeps the model's own words, so it needs none."""
     pp = postprocessing(model_dir)
-    # (0) A Table block whose cells the ground truth holds as body text becomes text, one block per row.
+    # (0) A Table block whose cells the ground truth holds as body text becomes one text block, a line per row.
     gt_cell_keys = Counter(G.key(c["text"]) for g in gt_grids for row in g for c in row if G.key(c["text"]))
     converted, conv_plain = [], []
     for b, txt in zip(blocks, plain):

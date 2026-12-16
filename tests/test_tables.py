@@ -113,12 +113,12 @@ def test_table_is_text_when_the_ground_truth_holds_its_cells_as_body_text():
     assert not table_is_text(schedule, cells, body + " vital signs ecg ")   # cells of a real table stay a table
 
 
-def test_rows_as_text_keeps_the_words_and_splits_the_box():
+def test_rows_as_text_keeps_the_words_in_one_block():
     grid = T.html_to_grid("<table><tr><td>Sponsor</td><td>Example Pharma</td></tr><tr><td></td><td></td></tr>"
                           "<tr><td>Phase</td><td>2</td></tr></table>")
     rows = rows_as_text(Block(0.1, 0.2, 0.9, 0.4, "", "Table"), grid)
-    assert [r.text for r in rows] == ["Sponsor Example Pharma", "Phase 2"] and {r.cls for r in rows} == {"Text"}
-    assert rows[0].y0 == 0.2 and abs(rows[0].y1 - 0.3) < 1e-9 and abs(rows[1].y1 - 0.4) < 1e-9
+    assert [r.text for r in rows] == ["Sponsor Example Pharma\nPhase 2"] and rows[0].cls == "Text"
+    assert (rows[0].x0, rows[0].y0, rows[0].x1, rows[0].y1) == (0.1, 0.2, 0.9, 0.4)
     assert rows[0].changes == ["Table->Text"]
 
 
