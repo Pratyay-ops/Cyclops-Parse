@@ -114,7 +114,7 @@ def test_postprocess_drops_repeats_only_in_page_margins():
     blocks = []
     for p in (1, 2, 3):
         blocks.append(block("Study ABC-123 Protocol", page=p, box=(0.1, 0.03, 0.9, 0.06)))      # running header
-        blocks.append(block("Batch No.: P95004 (10 mg)", page=p, box=(0.1, 0.4, 0.9, 0.43)))   # form field
+        blocks.append(block("Lot number: L-0001 (5 mg)", page=p, box=(0.1, 0.4, 0.9, 0.43)))   # form field
     roles = postprocess_roles(blocks, ["body"] * 6)
     assert roles == ["drop", "body"] * 3                 # the running header goes, the repeated form field stays
 
