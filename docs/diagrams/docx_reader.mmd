@@ -1,0 +1,23 @@
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83"}, "flowchart": {"wrappingWidth": 640, "htmlLabels": true}}}%%
+flowchart TB
+    A["DOCX body, in order<br/>paragraphs and tables"]:::io
+    S["Skip empty and table-of-contents paragraphs<br/>running headers and footers are not in the body"]:::step
+    CUES["<b>73 cues per paragraph</b> · its own, the previous and the next paragraph's<br/><b>Style</b> heading style · outline level · list style<br/><b>Font</b> bold · italic · underline · size vs body · size rank · capitals<br/><b>Layout</b> centred · keep-with-next · page break before · space before<br/><b>Numbering</b> typed '1.2.3' depth · Word list level<br/><b>Text</b> length · words · end punctuation · lowercase start · position"]:::inp
+    HC["<b>Heading classifier</b><br/>HistGradientBoosting · 300 trees<br/>independently labelled documents weighted ×3"]:::model
+    subgraph DEPTH["Depth of each heading · first rule that applies"]
+        direction LR
+        d1["1 · typed number<br/>'8.3.1' → depth 2"]:::rule
+        d2["2 · Word list level"]:::rule
+        d3["3 · outline level<br/>(Heading n style)"]:::rule
+        d4["4 · font-size rank"]:::rule
+        d5["5 · same depth as an earlier<br/>heading that looks the same<br/>else one below the current one"]:::rule
+        d1 --> d2 --> d3 --> d4 --> d5
+    end
+    T["Section tree<br/>heading numbers kept out of the heading text<br/>tables as HTML in their section"]:::io
+    A --> S --> CUES --> HC --> DEPTH --> T
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef step fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef inp fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef model fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef rule fill:#FEF3C7,stroke:#B45309,stroke-width:1.2px,color:#78350F
+    style DEPTH fill:#FFFBEB,stroke:#FCD34D

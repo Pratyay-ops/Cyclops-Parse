@@ -221,3 +221,65 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ======================================================================
+# This repository: data stays local and is never committed
+# ======================================================================
+data/*
+!data/README.md
+datasets/
+work/
+*.pdf
+*.doc
+*.docx
+*.pptx
+*.xlsx
+ground_truth.json
+manifest.csv
+*.jsonl
+# rendered pages, overlays, review screenshots
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.webp
+# small synthetic test fixtures only
+!tests/fixtures/**
+
+# Training runs, checkpoints, weights
+runs/
+outputs/
+checkpoints/
+predictions/
+review_queue/
+.nemotron/
+models/
+hf_cache/
+vllm-cache/
+uv-cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Third-party checkouts (pinned in the README, not vendored)
+Nemotron/
+parse35/
+
+# Secrets and local config
+.env.*
+!.env.example
+*.key
+*.pem
+credentials*
+
+# Experiment tracking and logs
+wandb/
+mlruns/
+logs/
+
+# Editors
+.vscode/
+.idea/

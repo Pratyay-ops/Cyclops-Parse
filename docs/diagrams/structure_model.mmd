@@ -1,0 +1,27 @@
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
+flowchart TB
+    subgraph IN["Per-block inputs · every block of the document"]
+        direction LR
+        x1["Class<br/>embedding · 16-d"]:::inp
+        x2["Layout<br/>box · page position · edge zone"]:::inp
+        x3["Cues<br/>numbering depth/kind · bold · case<br/>punctuation · length · table width"]:::inp
+        x4["Text<br/>MiniLM-L12 · 384-d · frozen"]:::inp
+    end
+    P["Projection → 128-d"]:::layer
+    BE["<b>Block encoder</b><br/>2-layer transformer · 4 heads<br/>windows of 1,024 blocks"]:::enc
+    R["<b>Role head</b><br/>drop · heading · body · table"]:::head
+    MH["<b>Merge head</b><br/>[h<sub>i</sub> ; h<sub>prev kept</sub>] + 16 pair cues<br/>page break · position · sentence end<br/>indent · column count · repeated header"]:::head
+    HE["<b>Heading encoder</b><br/>1-layer transformer<br/>over the document's headings"]:::enc
+    PP["<b>Parent pointer</b><br/>bilinear q·k + MLP(12 pair cues) vs root<br/>numbering prefix · depth · font size · indent · bold"]:::head
+    AS["Stack-constrained assembly<br/>→ section tree in page order"]:::out
+    x1 & x2 & x3 & x4 --> P --> BE
+    BE --> R
+    BE --> MH
+    BE -- "heading blocks" --> HE --> PP
+    R & MH & PP --> AS
+    classDef inp fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef layer fill:#F3F4F6,stroke:#6B7280,color:#111827
+    classDef enc fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef head fill:#FEF3C7,stroke:#B45309,stroke-width:1.5px,color:#78350F
+    classDef out fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    style IN fill:#F8FAFC,stroke:#CBD5E1

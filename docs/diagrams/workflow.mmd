@@ -1,0 +1,26 @@
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
+flowchart LR
+    DS["209 documents<br/>section-tree ground truth<br/>train 50 · val 79 · test 80"]:::data
+    RN["Render pages<br/>+ PDF text layer"]:::step
+    NP["Nemotron 3.5 Parse<br/>page predictions"]:::model
+    AL["Align blocks ↔ tree<br/>headings · paragraphs<br/>tables · parents"]:::step
+    LB["Block labels<br/>role · merge · parent"]:::data
+    TR["Train structure model<br/>5-fold CV · 30 epochs<br/>&lt; 1 min per fold"]:::train
+    OR["Oracle assembly<br/>= ceiling"]:::step
+    EV["Score per document<br/>text · words · headings<br/>tables · hierarchy"]:::eval
+    subgraph GATES["Release gates"]
+        direction TB
+        G1["Forgetting<br/>200 held-out NVIDIA pages"]:::gate
+        G2["Speed<br/>back-to-back throughput"]:::gate
+        G3["Single test run<br/>80 untouched documents"]:::gate
+    end
+    DS --> RN --> NP --> AL --> LB --> TR --> EV
+    AL --> OR --> EV
+    EV --> GATES
+    classDef data fill:#F3F4F6,stroke:#6B7280,color:#111827
+    classDef step fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef model fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef train fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef eval fill:#FEF3C7,stroke:#B45309,stroke-width:1.5px,color:#78350F
+    classDef gate fill:#FCE7F3,stroke:#BE185D,color:#831843
+    style GATES fill:#FDF2F8,stroke:#F9A8D4
