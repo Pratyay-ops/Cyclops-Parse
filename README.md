@@ -67,6 +67,32 @@ model card) is published separately on the Hugging Face Hub; the page parser is 
 Parse. See *Results* for why the fine-tuned parser is not the default (its weights are published on a separate
 branch of the release).
 
+`parse_finetune.document` is the launcher: give it PDF and DOCX files and it writes one section tree per file. It
+does the document-level work around the model: page rendering, calling the parser, the structure ensemble and
+assembly for PDFs, and the native reader for DOCX files.
+
+```bash
+uv sync --extra structure --extra docx
+export PARSE_WEIGHTS=<owner>/<release repo>          # or a local folder holding docstruct/ and docx/
+
+# DOCX only: no GPU, no parser server
+uv run parse-document a.docx b.docx --out-dir trees/
+
+# PDF: serve the parser once (repetition guard on, under the watchdog), then run the launcher
+export WORK=/path/to/work VLLM_IMAGE=<vllm image with Nemotron Parse support>
+hf download nvidia/Nemotron-3.5-Parse --revision b2df0e5fcedd292f502e92255d5d3db5b8070685 --local-dir ./parse35
+REP_GUARD=1 scripts/serve_vllm.sh ./parse35 parse 8201
+uv run parse-document report.pdf protocol.docx --out-dir trees/ --url http://127.0.0.1:8201 --nvidia-dir ./parse35
+```
+
+PDF pages are sent to the server 8 at a time (`--concurrency`). Without `--nvidia-dir` the launcher downloads only
+the parser's post-processing code from the pinned NVIDIA revision. A file that fails is reported and the rest go on;
+the exit code is 1 if any file failed. The DOCX classifier is stored as a Python pickle, which runs code when loaded:
+point `--weights` only at a release you trust.
+
+<details>
+<summary>The same steps one by one (for batch runs over a work folder)</summary>
+
 ```bash
 hf download nvidia/Nemotron-3.5-Parse --revision b2df0e5fcedd292f502e92255d5d3db5b8070685 --local-dir ./parse35
 hf download <owner>/<release repo> --local-dir ./release
@@ -92,6 +118,8 @@ uv run --extra structure python -m parse_finetune.docstruct_model predict --bloc
             ./release/docstruct/docstruct_seed3.pt --out pred.jsonl
 uv run python -m parse_finetune.docstruct assemble --blocks blocks.jsonl --pred pred.jsonl --out-dir trees/
 ```
+
+</details>
 
 Each `trees/<doc>.json` is `{"section_objects": [{"heading", "content", "tables": [{"html_content"}], "children"}]}`,
 the same shape as the ground truth, so `evaluate.py` and `docstruct.py score` read it directly. The parser answers
@@ -126,6 +154,7 @@ the targets close to the model's own distribution.
 
 ```
 parse_finetune/
+  document.py     the launcher: PDF/DOCX files in, one section tree each out (`parse-document`)
   pages.py        render DOCX/PDF to page images (fit to 1664x2048, like the endpoint) and read the text layer
   predict.py      run a served model over pages and keep its raw output (resumable)
   blocks.py       parse raw output into blocks and write blocks back as a target
