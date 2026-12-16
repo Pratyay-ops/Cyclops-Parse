@@ -91,3 +91,20 @@ def test_check_reports_a_changed_part(parts, tmp_path):
     save_file({"embeddings.weight": torch.randn(10, 8)}, str(encoder / "model.safetensors"))
     assert package.check(tmp_path / "release", parser, seeds, encoder, docx) == [
         "encoder tensor embeddings.weight differs"]
+
+
+def test_pack_reads_an_exported_fine_tune(parts, tmp_path):
+    """export.py writes the parser as shards with an index and a serving_source.json that records local paths."""
+    parser, seeds, encoder, docx = parts
+    tensors = load_file(str(parser / "model.safetensors"))
+    (parser / "model.safetensors").unlink()
+    save_file({"decoder.w": tensors["decoder.w"]}, str(parser / "model-00001-of-00002.safetensors"))
+    save_file({"encoder.b": tensors["encoder.b"]}, str(parser / "model-00002-of-00002.safetensors"))
+    (parser / "model.safetensors.index.json").write_text("{}")
+    (parser / "serving_source.json").write_text('{"base": "/some/local/path"}')
+    release = tmp_path / "release"
+    package.pack(parser, seeds, encoder, docx, release)
+    assert {"decoder.w", "encoder.b"} <= set(load_file(str(release / "model.safetensors")))
+    assert not list(release.glob("model-0000*")) and not (release / "model.safetensors.index.json").exists()
+    assert not (release / "serving_source.json").exists()
+    assert package.check(release, parser, seeds, encoder, docx) == []

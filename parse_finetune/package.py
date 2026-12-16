@@ -28,7 +28,10 @@ WEIGHTS = "model.safetensors"
 FORMAT = "parse-release/1"
 OUR_PREFIXES = ("docstruct.", "docx.")
 ENCODER = "docstruct.encoder."
-PARSER_SKIP = {WEIGHTS, "dflash2", "tests", "docs", "model-cards", "Dockerfile", "docker-compose.yaml", ".cache"}
+# besides the weights (model.safetensors or an exported fine-tune's shards): the shard index would send vLLM to files
+# the release does not have, and serving_source.json (export.py) records local paths
+PARSER_SKIP = {"model.safetensors.index.json", "serving_source.json", "dflash2", "tests", "docs", "model-cards",
+               "Dockerfile", "docker-compose.yaml", ".cache"}
 
 
 # ------------------------------------------------------------------------------------------------ trees
@@ -113,6 +116,21 @@ class PackedDocxModel:
 
 
 # ------------------------------------------------------------------------------------------------ pack
+def parser_tensors(parser: Path) -> dict:
+    """All of the parser's tensors: a snapshot's model.safetensors, or the shards of an exported fine-tune."""
+    from safetensors.torch import load_file
+    files = sorted(parser.glob("*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"no *.safetensors in {parser}")
+    tensors = {}
+    for f in files:
+        part = load_file(str(f))
+        if tensors.keys() & part.keys():
+            raise ValueError(f"{f.name} repeats tensors of another shard")
+        tensors.update(part)
+    return tensors
+
+
 def pack(parser: Path, docstruct: list[Path], encoder: Path, docx: Path, out: Path, drafter: Path | None = None):
     import torch
     from safetensors.torch import load_file, save_file
@@ -121,7 +139,7 @@ def pack(parser: Path, docstruct: list[Path], encoder: Path, docx: Path, out: Pa
     if (out / WEIGHTS).exists():
         raise FileExistsError(f"{out / WEIGHTS} exists; pack into a new folder")
     out.mkdir(parents=True, exist_ok=True)
-    tensors = load_file(str(parser / WEIGHTS))
+    tensors = parser_tensors(parser)
     clash = [k for k in tensors if k.startswith(OUR_PREFIXES)]
     if clash:
         raise ValueError(f"parser tensor names collide with the release prefixes: {clash[:3]}")
@@ -141,7 +159,7 @@ def pack(parser: Path, docstruct: list[Path], encoder: Path, docx: Path, out: Pa
                  "docx.n_features": str(model.head.n_features_in_)})
     save_file(tensors, str(out / WEIGHTS), metadata=meta)
     for p in parser.iterdir():
-        if p.name in PARSER_SKIP:
+        if p.name in PARSER_SKIP or p.suffix == ".safetensors":
             continue
         dest = out / ("BASE_MODEL_CARD.md" if p.name == "README.md" else p.name)
         shutil.copytree(p, dest) if p.is_dir() else shutil.copy2(p, dest)
@@ -232,7 +250,7 @@ def check(release: Path, parser: Path, docstruct: list[Path], encoder: Path, doc
 
     from .docx_reader import DocxModel
     problems = []
-    src = load_file(str(parser / WEIGHTS))
+    src = parser_tensors(parser)
     with safe_open(str(release / WEIGHTS), "pt") as f:
         names = set(f.keys())
         ours = {k for k in names if k.startswith(OUR_PREFIXES)}
