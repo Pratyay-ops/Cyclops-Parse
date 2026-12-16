@@ -13,6 +13,9 @@ Corrections, in order:
      rows are placed only when their words are on the page (each page word used once), and a replacement must be
      at least as grounded as the base table. Without that check, rows of multi-page tables full of 'X' cells were
      packed into one page's target and the model learned to write table text that is not in the image.
+     A Table block whose cells the ground truth holds as body text (not as table cells) becomes Text, one block per
+     row in the words the model read: the ground truth's convention for what is a table, which the base model and
+     reference readers both over-apply (300 tables against 169 on the 50 independently labelled documents).
 Pages are flagged for review instead of changed when a match is uncertain, and pages whose base output hit the
 token limit are excluded.
 
@@ -45,6 +48,8 @@ TABLE_GROUND = 0.9                       # a replacement table must have at leas
 GROUND_SLACK = 0.02                      # ... and be no less grounded than the base table it replaces, within this
 GENERIC = {"x", "yes", "no", "na", "nd", "tbd", "ok", "n/a"}   # filler cells that cannot place a row on a page
 TABLE_ACCEPT = 0.5                       # minimum cell F1 between the base table and the replacement
+TABLE_AS_TEXT = 0.5                      # a Table block becomes text when this much larger a share of its cells
+                                         # is ground-truth body text than ground-truth table cells
 TEXT_AS_TABLE_COVER = 0.8                # share of a text block's words that must be one table's cell words
 PAGE_NUMBER = re.compile(r"^(page\s*)?#+(\s*(of|/)\s*#+)?$")
 LEADER = re.compile(r"(\.{4,}|…{2,}|_{4,}|(\s\.){3,})")
@@ -228,15 +233,54 @@ def gt_rows_for(base_keys: Counter, gt_grids: list[list[list[dict]]], pool: Coun
     return best[1], best[2]
 
 
+def table_is_text(base_keys: Counter, gt_cell_keys: Counter, gt_body_key: str) -> bool:
+    """The ground truth holds this 'table' as body text: its cells are far more often body text than table cells."""
+    keys = list(base_keys.elements())
+    if len(keys) < 2:
+        return False
+    in_table = sum(1 for k in keys if k in gt_cell_keys) / len(keys)
+    in_body = sum(1 for k in keys if f" {k} " in gt_body_key) / len(keys)
+    return in_body - in_table >= TABLE_AS_TEXT
+
+
+def rows_as_text(b: Block, grid: list[list[dict]]) -> list[Block]:
+    """One Text block per non-empty row, in the words the model read, each taking its share of the table's box."""
+    lines = [" ".join(c["text"] for c in row if c["text"]) for row in grid]
+    lines = [line for line in lines if line.strip()]
+    if not lines:
+        return [b]
+    h = (b.y1 - b.y0) / len(lines)
+    return [Block(b.x0, b.y0 + i * h, b.x1, b.y0 + (i + 1) * h, line, "Text", b.changes + ["Table->Text"])
+            for i, line in enumerate(lines)]
+
+
 def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_tokens, gt_body_key, model_dir,
                    flags: list[str], pool: Counter) -> list[Block]:
-    """`pool` holds the page's words from its PDF text layer. Without one nothing is changed: a ground-truth row is
-    only written into a page's target when its words are printed on that page."""
+    """`pool` holds the page's words from its PDF text layer:
+    without one no table content is replaced, since a ground-truth row is only written into a page's target when
+    its words are printed on that page. Turning a 'table' into text keeps the model's own words, so it needs none."""
+    pp = postprocessing(model_dir)
+    # (0) A Table block whose cells the ground truth holds as body text becomes text, one block per row.
+    gt_cell_keys = Counter(G.key(c["text"]) for g in gt_grids for row in g for c in row if G.key(c["text"]))
+    converted, conv_plain = [], []
+    for b, txt in zip(blocks, plain):
+        if b.cls == "Table":
+            grid = T.html_to_grid(pp.postprocess_text(b.text, cls="Table", table_format="HTML"))
+            keys = Counter(G.key(c["text"]) for row in grid for c in row if G.key(c["text"]))
+            if table_is_text(keys, gt_cell_keys, gt_body_key):
+                rows = rows_as_text(b, grid)
+                converted.extend(rows)
+                conv_plain.extend(r.text for r in rows)
+                continue
+        converted.append(b)
+        conv_plain.append(txt)
+    blocks, plain = converted, conv_plain
+    if not gt_grids:
+        return blocks
     if not pool:
         if any(b.cls == "Table" for b in blocks):
             flags.append("table_no_text_layer")
         return blocks
-    pp = postprocessing(model_dir)
     # (a) Table blocks: replace their content with the ground-truth rows printed on this page.
     for j, b in enumerate(blocks):
         if b.cls != "Table":
@@ -281,7 +325,7 @@ def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_toke
 
     for j, b in enumerate(blocks):
         is_cells = False
-        if b.cls in {"Text", "List-item", "Caption"} and gt_grids:
+        if b.cls in {"Text", "List-item", "Caption"} and gt_grids and "Table->Text" not in b.changes:
             words = G.toks(plain[j])
             if len(words) >= 3:
                 cover = max(sum((Counter(words) & tok).values()) / len(words) for tok in gt_cell_tokens)
@@ -331,9 +375,8 @@ def build_doc(pages: list[dict], preds: dict, gt: G.GroundTruth, model_dir: str,
         blocks = doc_blocks[i]
         plain = [plain_text(b, model_dir) for b in blocks]
         relabel_headings(blocks, plain, gt_heads, gt_body_key)
-        if gt_grids:
-            blocks = correct_tables(blocks, plain, gt_grids, gt_cell_tokens, gt_body_key, model_dir, flags,
-                                    (words or {}).get(p["page"], Counter()))
+        blocks = correct_tables(blocks, plain, gt_grids, gt_cell_tokens, gt_body_key, model_dir, flags,
+                                (words or {}).get(p["page"], Counter()))
         if rec.get("finish_reason") == "length":
             flags.append("base_hit_token_limit")
         if rec["raw"].strip() and not blocks:

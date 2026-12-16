@@ -16,6 +16,7 @@ from parse_finetune.labels import (
     gt_rows_for,
     hf_key,
     printed_rows,
+    rows_as_text,
     slice_rows,
 )
 
@@ -94,11 +95,31 @@ def test_rows_from_other_pages_are_never_placed():
     assert printed_rows(SCHEDULE, words("Blood pressure X X")) == []
 
 
-def test_no_text_layer_means_no_table_correction():
-    table = Block(0.1, 0.1, 0.9, 0.5, "\\begin{tabular}{c}x\\\\\n\\end{tabular}", "Table")
+@pytest.mark.skipif(not os.environ.get("PARSE_MODEL_DIR"), reason="needs PARSE_MODEL_DIR")
+def test_no_text_layer_means_no_table_content_correction():
+    table = Block(0.1, 0.1, 0.9, 0.5, "\\begin{tabular}{cc}Vital signs & X\\\\\n\\end{tabular}", "Table")
     flags = []
-    out = correct_tables([table], ["x"], [SCHEDULE], [], " ", "unused-model-dir", flags, Counter())
+    out = correct_tables([table], ["x"], [SCHEDULE], [], " ", os.environ["PARSE_MODEL_DIR"], flags, Counter())
     assert out == [table] and flags == ["table_no_text_layer"]
+
+
+def test_table_is_text_when_the_ground_truth_holds_its_cells_as_body_text():
+    from parse_finetune.labels import table_is_text
+    body = " " + " ".join(G.key(t) for t in ["Study title", "A made-up trial", "Sponsor", "Example Pharma"]) + " "
+    form = Counter(G.key(t) for t in ["Study title", "A made-up trial", "Sponsor", "Example Pharma"])
+    cells = Counter(G.key(c["text"]) for row in SCHEDULE for c in row if c["text"])
+    assert table_is_text(form, cells, body)                      # a key-value form the ground truth keeps as text
+    schedule = Counter(G.key(t) for t in ["Vital signs", "X", "X", "ECG", "X"])
+    assert not table_is_text(schedule, cells, body + " vital signs ecg ")   # cells of a real table stay a table
+
+
+def test_rows_as_text_keeps_the_words_and_splits_the_box():
+    grid = T.html_to_grid("<table><tr><td>Sponsor</td><td>Example Pharma</td></tr><tr><td></td><td></td></tr>"
+                          "<tr><td>Phase</td><td>2</td></tr></table>")
+    rows = rows_as_text(Block(0.1, 0.2, 0.9, 0.4, "", "Table"), grid)
+    assert [r.text for r in rows] == ["Sponsor Example Pharma", "Phase 2"] and {r.cls for r in rows} == {"Text"}
+    assert rows[0].y0 == 0.2 and abs(rows[0].y1 - 0.3) < 1e-9 and abs(rows[1].y1 - 0.4) < 1e-9
+    assert rows[0].changes == ["Table->Text"]
 
 
 def test_slice_keeps_whole_table():
