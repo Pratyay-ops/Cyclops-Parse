@@ -19,6 +19,8 @@ dependencies = [
 dev = ["pytest>=8.0"]
 # the document structure model's training and inference (parse_finetune.docstruct_model embed/train/predict)
 structure = ["torch>=2.4", "transformers>=4.45"]
+# native DOCX reading with learned heading detection (parse_finetune.docx_reader)
+docx = ["python-docx>=1.1", "scikit-learn>=1.4"]
 
 [build-system]
 requires = ["hatchling>=1.25"]

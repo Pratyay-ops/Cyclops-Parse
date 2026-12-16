@@ -9,14 +9,22 @@ base model's own output, trains with NVIDIA's [Nemotron Parse recipe](https://gi
 No documents, labels or weights are stored here: every script takes local paths.
 
 The parser reads one page at a time, so a paragraph or table that crosses a page break comes back in pieces and
-headings carry no level. A second, small **document structure model** reads all of a document's blocks at once and
-rebuilds the section tree:
+headings carry no level. For PDFs, a second, small **document structure model** reads all of a document's blocks at
+once and rebuilds the section tree. DOCX files skip page reading altogether: a **native DOCX reader** takes text and
+tables straight from the file and finds headings with a small classifier over their formatting.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
 flowchart LR
-    A["📄 PDF / DOCX<br/>document"]:::io
-    subgraph PAGE["Page reading · one page at a time · GPU"]
+    A["📄 Document"]:::io
+    subgraph DOCXP["DOCX · read from the file · CPU"]
+        direction TB
+        K["Native reader<br/>paragraphs · tables · formatting<br/>in body order"]:::step
+        L["<b>Heading classifier</b><br/>gradient-boosted trees<br/>73 formatting cues"]:::new
+        M["Depth rules<br/>numbering · outline level<br/>look-alike headings"]:::step
+        K --> L --> M
+    end
+    subgraph PAGE["PDF · page reading · one page at a time · GPU"]
         direction TB
         B["Render page<br/>fit to 1664×2048"]:::step
         C["<b>Nemotron 3.5 Parse</b><br/>630.8M params · vLLM · BF16"]:::model
@@ -26,23 +34,26 @@ flowchart LR
         D -. "speculative decoding" .-> C
         G -. "closes looping blocks" .-> C
     end
-    subgraph DOC["Document structure · whole document at once"]
+    subgraph DOC["PDF · document structure · whole document at once"]
         direction TB
         E["Blocks<br/>class · box · text · page"]:::step
-        F["<b>Structure model</b><br/>0.54M params<br/>+ frozen encoder 117.7M"]:::new
+        F["<b>Structure model × 3</b><br/>seed ensemble · 0.54M params each<br/>+ frozen encoder 117.7M"]:::new
         H["role · merge · parent<br/>per block"]:::step
-        I["Assembly<br/>open-section stack"]:::step
+        I["Assembly<br/>open-section stack · numbers out of headings<br/>chart data dropped"]:::step
         E --> F --> H --> I
     end
     J["🌳 Section tree JSON<br/>nested headings · joined paragraphs<br/>merged tables · no running headers"]:::io
-    A --> B
+    A -- "DOCX" --> K
+    A -- "PDF" --> B
     C --> E
+    M --> J
     I --> J
     classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
     classDef step fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#1F2937
     classDef model fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
     classDef aux fill:#E0E7FF,stroke:#6366F1,stroke-width:1px,color:#312E81
     classDef new fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    style DOCXP fill:#FFFBEB,stroke:#FCD34D
     style PAGE fill:#F8FAFC,stroke:#CBD5E1
     style DOC fill:#F0FDF4,stroke:#86EFAC
 ```
@@ -51,26 +62,34 @@ flowchart LR
 
 ## Using the released pipeline
 
-The release (document structure model, sentence encoder, repetition guard, results and a model card) is published
-separately on the Hugging Face Hub; the page parser is NVIDIA's unchanged Nemotron 3.5 Parse. See *Results* for why
-the fine-tuned parser is not the default (its weights are published on a separate branch of the release).
+The release (document structure models, sentence encoder, DOCX heading classifier, repetition guard, results and a
+model card) is published separately on the Hugging Face Hub; the page parser is NVIDIA's unchanged Nemotron 3.5
+Parse. See *Results* for why the fine-tuned parser is not the default (its weights are published on a separate
+branch of the release).
 
 ```bash
 hf download nvidia/Nemotron-3.5-Parse --revision b2df0e5fcedd292f502e92255d5d3db5b8070685 --local-dir ./parse35
 hf download <owner>/<release repo> --local-dir ./release
 export WORK=/path/to/work VLLM_IMAGE=<vllm image with Nemotron Parse support>
-# 1. serve the parser with the repetition guard (vllm_ext/rep_guard.py) under the watchdog
+
+# DOCX: read the file itself (CPU only; the `docx` extra adds python-docx and scikit-learn)
+uv run --extra docx python -m parse_finetune.docx_reader read --model ./release/docx/docx_reader.pkl \
+    --docx a.docx b.docx --out-dir trees/
+
+# PDF: 1. serve the parser with the repetition guard (vllm_ext/rep_guard.py) under the watchdog
 REP_GUARD=1 scripts/serve_vllm.sh ./parse35 parse 8201
 # 2. pages -> raw block strings (pages.jsonl rows: {split, doc_id, page, image}, images relative to WORK/data)
 uv run python -m parse_finetune.predict --work $WORK --url http://127.0.0.1:8201 --pages pages.jsonl \
     --splits <split> --out preds.jsonl
 docker stop parse
-# 3. blocks -> one section tree per document (the `structure` extra adds torch and transformers)
+# 3. blocks -> one section tree per document, with the three-seed ensemble (the `structure` extra adds torch
+#    and transformers)
 uv run python -m parse_finetune.docstruct blocks --model-dir ./parse35 --preds preds.jsonl --out blocks.jsonl
 uv run --extra structure python -m parse_finetune.docstruct_model embed --blocks blocks.jsonl \
     --encoder ./release/docstruct/encoder --out emb.npz
 uv run --extra structure python -m parse_finetune.docstruct_model predict --blocks blocks.jsonl --emb emb.npz \
-    --model ./release/docstruct/docstruct.pt --out pred.jsonl
+    --model ./release/docstruct/docstruct.pt ./release/docstruct/docstruct_seed2.pt \
+            ./release/docstruct/docstruct_seed3.pt --out pred.jsonl
 uv run python -m parse_finetune.docstruct assemble --blocks blocks.jsonl --pred pred.jsonl --out-dir trees/
 ```
 
@@ -121,7 +140,9 @@ parse_finetune/
   forgetting.py   score models on held-out NVIDIA pages against the base model (forgetting gate)
   speed.py        DFlash2 draft acceptance and page throughput of one prediction run
   docstruct.py    document blocks, labels from section-tree ground truth, tree assembly, hierarchy metric
-  docstruct_model.py  the document structure model (train / predict) and a rule baseline
+  docstruct_model.py  the document structure model (train / predict, ensembles) and a rule baseline
+  docx_reader.py  native DOCX reading: paragraphs, tables, learned heading detection, depth rules
+  fontcues.py     font size, bold and italic per block from a PDF's text layer (optional structure-model input)
 vllm_ext/
   rep_guard.py    vLLM logits processor that closes a block when its text starts to loop
 scripts/
@@ -305,6 +326,22 @@ end, lowercase start, indent, column count, repeated header row); a second trans
 each earlier heading as parent with numbering-prefix, depth, font-size, indent and bold cues. Assembly only lets a
 heading attach to a section that is still open, so the tree's reading order equals the page order.
 
+Three details matter as much as the model:
+- **Ensemble.** The release averages the role, merge and parent probabilities of three models trained with
+  different seeds (`predict --model a.pt b.pt c.pt`). Seed-to-seed spread is about ±1 heading point; the average
+  beats every single seed (PDF headings +1.4, hierarchy +1.8 points in cross-validation).
+- **Output conventions.** Assembly writes a heading without its number (`8.3.1 Physical Examinations` becomes
+  `Physical Examinations`, as section trees keep the number apart), and a chart keeps only its title, notes and
+  callout labels, not the data series the parser transcribes. Together with the next point these raised body-text
+  similarity by 4 points.
+- **Running headers.** Text repeated on at least 30% of pages is dropped only when it sits in the top or bottom 12%
+  of the page; a field repeated in the body of a form is content.
+
+`fontcues.py` adds font size, bold and italic shares per block from the PDF text layer, and `train --font` uses
+them. They separate headings from body text well (83% of heading blocks are mostly bold against 15% of body
+blocks) but did not improve heading decisions, which follow labelling conventions more than visual prominence
+(PDF headings 0.79 with font cues against 0.84 without), so the release does not use them.
+
 ```bash
 uv run python -m parse_finetune.docstruct blocks --dataset $DATASET --work $WORK --model-dir $MODEL \
     --preds $WORK/preds/base.jsonl --out $WORK/docstruct/blocks.jsonl
@@ -312,7 +349,57 @@ uv run python -m parse_finetune.docstruct score --dataset $DATASET --blocks $WOR
 uv run --extra structure python -m parse_finetune.docstruct_model embed --blocks $WORK/docstruct/blocks.jsonl \
     --encoder <sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 folder> --out $WORK/docstruct/emb.npz
 uv run --extra structure python -m parse_finetune.docstruct_model train --blocks $WORK/docstruct/blocks.jsonl \
-    --emb $WORK/docstruct/emb.npz --train-docs train_docs.txt --epochs 30 --out $WORK/docstruct/docstruct.pt
+    --emb $WORK/docstruct/emb.npz --train-docs train_docs.txt --epochs 30 --seed 2 --out $WORK/docstruct/docstruct_seed2.pt
+```
+
+## DOCX reader
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83"}, "flowchart": {"wrappingWidth": 640, "htmlLabels": true}}}%%
+flowchart TB
+    A["DOCX body, in order<br/>paragraphs and tables"]:::io
+    S["Skip empty and table-of-contents paragraphs<br/>running headers and footers are not in the body"]:::step
+    CUES["<b>73 cues per paragraph</b> · its own, the previous and the next paragraph's<br/><b>Style</b> heading style · outline level · list style<br/><b>Font</b> bold · italic · underline · size vs body · size rank · capitals<br/><b>Layout</b> centred · keep-with-next · page break before · space before<br/><b>Numbering</b> typed '1.2.3' depth · Word list level<br/><b>Text</b> length · words · end punctuation · lowercase start · position"]:::inp
+    HC["<b>Heading classifier</b><br/>HistGradientBoosting · 300 trees<br/>independently labelled documents weighted ×3"]:::model
+    subgraph DEPTH["Depth of each heading · first rule that applies"]
+        direction LR
+        d1["1 · typed number<br/>'8.3.1' → depth 2"]:::rule
+        d2["2 · Word list level"]:::rule
+        d3["3 · outline level<br/>(Heading n style)"]:::rule
+        d4["4 · font-size rank"]:::rule
+        d5["5 · same depth as an earlier<br/>heading that looks the same<br/>else one below the current one"]:::rule
+        d1 --> d2 --> d3 --> d4 --> d5
+    end
+    T["Section tree<br/>heading numbers kept out of the heading text<br/>tables as HTML in their section"]:::io
+    A --> S --> CUES --> HC --> DEPTH --> T
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef step fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef inp fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef model fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef rule fill:#FEF3C7,stroke:#B45309,stroke-width:1.2px,color:#78350F
+    style DEPTH fill:#FFFBEB,stroke:#FCD34D
+```
+
+*Rendered: [docs/diagrams/docx_reader.svg](docs/diagrams/docx_reader.svg)*
+
+A DOCX file already holds its text, tables and formatting exactly, so `docx_reader.py` reads the body in order with
+python-docx instead of rendering pages: no running headers or footers, no page breaks inside paragraphs or tables,
+no recognition errors. Only about half of real headings use Word heading styles, so a gradient-boosted classifier
+decides which paragraphs are headings from 73 formatting cues (the paragraph's own and its neighbours'). Depth comes
+from rules, in order: typed numbering, Word's list level, the outline level of the style, the font-size rank, and
+otherwise the level of the first earlier heading that looks the same. Numbering comes before the style because
+excerpted documents often style every heading "Heading 1" while their numbering keeps the levels; the look-alike
+rule keeps unnumbered sibling headings at one level instead of nesting each under the previous one. A learned depth
+classifier placed headings worse in cross-validation and is not used.
+
+Training labels come from aligning paragraphs to the ground-truth tree (table-of-contents lines are never labels).
+`--prefer` weights documents whose labels follow the target convention (here the independently labelled ones) ×3.
+
+```bash
+uv run --extra docx python -m parse_finetune.docx_reader train --dataset $DATASET --docs train_docs.txt \
+    --prefer independent_docs.txt --out docx_reader.pkl
+uv run --extra docx python -m parse_finetune.docx_reader score --dataset $DATASET --model docx_reader.pkl \
+    --docs heldout_docs.txt --rows rows.json
 ```
 
 ## Results
@@ -320,28 +407,49 @@ uv run --extra structure python -m parse_finetune.docstruct_model train --blocks
 From one run of this tooling on 209 English protocols, procedures, consent forms and process documents (50 with
 independently produced section-tree ground truth, 159 with approved ground truth from an incumbent pipeline; split
 train 50 / validation 79 / test 80). Scores are means over documents; Hierarchy is the F1 of headings that also sit
-under the right parent heading. "Reference" is the incumbent pipeline.
+under the right parent heading. "Reference" is the incumbent pipeline. No step of this pipeline uses an LLM.
 
-**Test set, 80 documents, single run at the end**
-
-| | Text | Word F1 | Heading | Table | Hierarchy |
-|---|---|---|---|---|---|
-| Nemotron 3.5 Parse, flat page output (+ guard) | 0.941 | 0.965 | 0.823 | 0.916 | 0.480 |
-| + document structure model | 0.940 | 0.964 | **0.881** | **0.923** | **0.744** |
-| Fine-tuned parser + guard + structure model | 0.937 | 0.964 | 0.868 | 0.927 | 0.724 |
-| Ceiling (perfect structure decisions on the same blocks) | 0.946 | 0.967 | 0.988 | 0.924 | 0.933 |
-| Reference | 0.991 | 0.995 | 0.989 | 0.997 | 0.945 |
-
-**Independent ground truth, 50 documents, cross-validated** (each document scored by models trained without it)
+**Independent ground truth, 50 documents, cross-validated** (each document scored by models trained without it;
+this is the only set that measures accuracy rather than agreement with the incumbent)
 
 | | Text | Word F1 | Heading | Table | Hierarchy |
 |---|---|---|---|---|---|
 | Nemotron 3.5 Parse, flat page output | 0.873 | 0.895 | 0.830 | 0.661 | 0.480 |
-| + document structure model | 0.876 | 0.898 | **0.852** | 0.651 | **0.615** |
-| Fine-tuned parser (2 folds) + guard, flat | 0.879 | 0.898 | 0.834 | 0.653 | — |
+| Previous release: + one structure model | 0.876 | 0.898 | 0.852 | 0.651 | 0.615 |
+| **This release** (DOCX reader + three-seed structure ensemble) | **0.930** | **0.941** | **0.858** | **0.657** | **0.682** |
 | Reference | 0.934 | 0.937 | 0.929 | 0.685 | 0.760 |
+| This release − reference, 95% bootstrap interval | −0.004 [−0.032, +0.040] | +0.005 [−0.017, +0.042] | −0.071 [−0.111, −0.039] | −0.028 [−0.053, −0.005] | −0.078 [−0.159, +0.011] |
+
+| By source type | Text | Word F1 | Heading | Table | Hierarchy |
+|---|---|---|---|---|---|
+| DOCX (19), DOCX reader | **0.919** | **0.957** | 0.862 | 0.804 | 0.739 |
+| DOCX (19), reference | 0.901 | 0.928 | 0.942 | 0.816 | 0.879 |
+| PDF (31), parser + structure ensemble | 0.936 | 0.932 | 0.855 | 0.555 | 0.646 |
+| PDF (31), reference | 0.954 | 0.942 | 0.920 | 0.593 | 0.685 |
+
+**Test set, 80 documents** (ground truth is the incumbent's approved output, so these scores measure agreement with
+it; this is the test set's second run, the first being the previous release, and nothing was tuned on it)
+
+| | Text | Word F1 | Heading | Table | Hierarchy |
+|---|---|---|---|---|---|
+| Nemotron 3.5 Parse, flat page output (+ guard) | 0.941 | 0.965 | 0.823 | 0.916 | 0.480 |
+| Previous release: + one structure model | 0.940 | 0.964 | 0.881 | 0.923 | 0.744 |
+| Fine-tuned parser + guard + one structure model | 0.937 | 0.964 | 0.868 | 0.927 | 0.724 |
+| **This release** | **0.961** | **0.977** | **0.885** | **0.957** | **0.765** |
+| — DOCX (50), DOCX reader | 0.986 | 0.993 | 0.923 | 0.994 | 0.852 |
+| — PDF (30), parser + structure ensemble | 0.919 | 0.949 | 0.822 | 0.906 | 0.623 |
+| Reference | 0.991 | 0.995 | 0.989 | 0.997 | 0.945 |
 
 What we learned:
+- **Reading DOCX natively beats page parsing** and, on independently labelled documents, beats the reference on
+  body text (+1.8 points) and words (+2.9). Headings and hierarchy remain behind it.
+- **Against the reference** on the independent set, this release ties on text and words (both intervals include
+  zero) and trails on headings (−7.1 points), tables (−2.8) and hierarchy (−7.8, interval includes zero). Much of
+  the heading gap is labelling convention: some documents mark a bold run-in phrase ("**Purpose:** The purpose of
+  …") or a cover-page label as a heading and others do not (in the independently labelled PDFs only about one bold
+  run-in phrase in seven is a heading), which formatting alone cannot predict.
+- **Output conventions moved text scores more than any model change**: moving numbers out of headings, dropping
+  chart data series and keeping repeated form fields raised text similarity from 0.876 to 0.916.
 - **Fine-tuning the page parser barely helps** on documents labelled independently of the incumbent (all scores
   within 1.3 points of the base model) and gains nothing on the test set; most of its validation gain was learning the
   incumbent's labelling conventions. With 30% replay of NVIDIA's open data, general-document scores stay within about
@@ -350,13 +458,16 @@ What we learned:
 - **Fine-tuned checkpoints loop on fragile pages** (token-level repetition to the token limit), even with
   speculative decoding off. The repetition guard removes the loops for base and fine-tuned models at no throughput
   cost.
-- **The page-at-a-time limit is the larger problem**: the document structure model lifts hierarchy by 13–26 points
-  and headings by 2–6 points while keeping the parser unchanged, so it brings no forgetting and no slowdown.
+- **The page-at-a-time limit is the larger problem for PDFs**: on PDFs the structure ensemble lifts hierarchy over
+  the flat parser output by 11 points (independent set, 0.540 to 0.646) and 27 points (test set, 0.356 to 0.623);
+  headings gain 7 points on the independent set and lose 1.4 on the test set. The parser stays unchanged, so this
+  brings no forgetting and no slowdown.
 - **Speed**: with the guard, the fine-tuned and base parsers run at the same throughput on one GB10 (1.23 vs 1.25
-  pages/s on long documents, 1.89 vs 1.89 on general pages, measured back to back).
+  pages/s on long documents, 1.89 vs 1.89 on general pages, measured back to back). The DOCX reader needs no GPU.
 
-The released configuration is therefore NVIDIA's unchanged parser + the repetition guard + the document structure
-model; the fine-tuned parser weights are published separately as an experimental artefact.
+The released configuration is therefore the DOCX reader for DOCX files and, for PDFs, NVIDIA's unchanged parser +
+the repetition guard + the three-seed structure ensemble; the fine-tuned parser weights are published separately as
+an experimental artefact.
 
 ## Release gates
 

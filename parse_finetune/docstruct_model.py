@@ -124,8 +124,19 @@ def numeric_features(blocks: list[dict]) -> np.ndarray:
             float(b.get("numbering_kind") == "letter"), float(b.get("starts_lower", False)),
             float(b.get("ends_punct", False)), float(b.get("bold", False)), b.get("upper_ratio", 0.0),
             math.log1p(b.get("n_chars", 0)) / 8, b.get("n_cols", 0) / 10,
+            *font_features(b.get("font")),
         ])
     return np.asarray(rows, dtype=np.float32)
+
+
+N_BASE_FEATURES = 20   # checkpoints trained before font cues use only this prefix of numeric_features
+
+
+def font_features(f: dict | None) -> list[float]:
+    """PDF text-layer font cues (fontcues.py); zeros with a missing-flag for blocks without text-layer characters."""
+    if not f or not f.get("chars"):
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+    return [min(max(f["size_rel"] - 1.0, -0.5), 2.0), f["size_rank"] / 4, f["bold"], f["italic"], 1.0]
 
 
 # ------------------------------------------------------------------------------------------------ data
@@ -270,11 +281,12 @@ def build_model(n_num: int, d_emb: int, d: int = 128, layers: int = 2):
     return DocStruct()
 
 
-def doc_tensors(d: dict, emb: np.ndarray):
+def doc_tensors(d: dict, emb: np.ndarray, n_num: int | None = None):
     import torch
     blocks = d["blocks"]
     prev = prev_kept(blocks)
-    return {"blocks": blocks, "num": torch.tensor(numeric_features(blocks)),
+    num = numeric_features(blocks)
+    return {"blocks": blocks, "num": torch.tensor(num[:, :n_num] if n_num else num),
             "cls": torch.tensor([CLASSES.index(b["cls"]) if b["cls"] in CLASSES else len(CLASSES) for b in blocks]),
             "emb": torch.tensor(emb.astype(np.float32)), "prev": torch.tensor(prev),
             "mpair": torch.tensor(merge_pair_features(blocks, prev)),
@@ -308,17 +320,25 @@ def losses(model, t):
 
 
 def predict_doc(model, t, role_override=None):
+    """Roles, merges and heading parents of one document. With lists of models and of their tensors (an
+    ensemble), the role, merge and parent probabilities are averaged before each decision."""
     import torch
+    models, ts = (model, t) if isinstance(model, (list, tuple)) else ([model], [t])
     with torch.no_grad():
-        dev = t["num"].device
-        h = model.encode(t["num"], t["cls"], t["emb"])
-        roles = model.role(h).argmax(-1).tolist() if role_override is None else role_override
-        merge = (torch.sigmoid(model.merge_logits(h, t["prev"], t["mpair"])) > 0.5).long().tolist()
+        dev = ts[0]["num"].device
+        hs = [m.encode(x["num"], x["cls"], x["emb"]) for m, x in zip(models, ts)]
+        if role_override is None:
+            roles = torch.stack([m.role(h).softmax(-1) for m, h in zip(models, hs)]).mean(0).argmax(-1).tolist()
+        else:
+            roles = role_override
+        mp = torch.stack([torch.sigmoid(m.merge_logits(h, x["prev"], x["mpair"])) for m, h, x in zip(models, hs, ts)])
+        merge = (mp.mean(0) > 0.5).long().tolist()
         head_idx = [i for i, r in enumerate(roles) if r == 1]
         parent = [-1] * len(roles)
         if head_idx:
-            lp = model.parent_logprobs(h, head_idx, torch.tensor(heading_pair_features(t["blocks"], head_idx), device=dev))
-            for j, c in enumerate(lp.argmax(1).tolist()):
+            pair = torch.tensor(heading_pair_features(ts[0]["blocks"], head_idx), device=dev)
+            pp = torch.stack([m.parent_logprobs(h, head_idx, pair).exp() for m, h in zip(models, hs)]).mean(0)
+            for j, c in enumerate(pp.argmax(1).tolist()):
                 parent[head_idx[j]] = -1 if c == 0 else head_idx[c - 1]
     return [ROLES[r] for r in roles], merge, parent
 
@@ -358,12 +378,13 @@ def load_emb(path: str) -> dict:
 def train(args) -> None:
     import torch
     import torch.nn as nn
-    random.seed(SEED)
-    torch.manual_seed(SEED)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     embs = load_emb(args.emb)
-    tr = [to(doc_tensors(d, embs[d["doc_id"]]), dev) for d in load_docs(args.blocks, read_list(args.train_docs))]
-    va = [to(doc_tensors(d, embs[d["doc_id"]]), dev) for d in load_docs(args.blocks, read_list(args.val_docs))] \
+    n_num = None if args.font else N_BASE_FEATURES
+    tr = [to(doc_tensors(d, embs[d["doc_id"]], n_num), dev) for d in load_docs(args.blocks, read_list(args.train_docs))]
+    va = [to(doc_tensors(d, embs[d["doc_id"]], n_num), dev) for d in load_docs(args.blocks, read_list(args.val_docs))] \
         if args.val_docs else []
     model = build_model(tr[0]["num"].shape[1], tr[0]["emb"].shape[1]).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
@@ -398,17 +419,29 @@ def train(args) -> None:
                 "log": log}, args.out)
 
 
+MARGIN = 0.12   # share of the page height at the top and at the bottom where running headers and footers sit
+
+
 def postprocess_roles(blocks: list[dict], roles: list[str]) -> list[str]:
-    """Drop non-table text repeated on at least 30% of pages (running headers and footers the model kept), and
-    never make a table-of-contents line a heading."""
-    from collections import Counter
+    """Drop non-table text in the top or bottom page margin that repeats there on at least 30% of pages (running
+    headers and footers the model kept), and never make a table-of-contents line a heading. Text repeated in the
+    body of the page (a form's recurring field, a repeated label) is content and stays."""
     n_pages = len({b["page"] for b in blocks})
-    norm = lambda t: re.sub(r"\d+", "#", (t or "").strip().lower())
-    rep = Counter(norm(b.get("text")) for b in blocks)
+    def norm(t):
+        return re.sub(r"\d+", "#", (t or "").strip().lower())
+
+    def in_margin(b):
+        return bool(b.get("box")) and (b["box"][1] < MARGIN or b["box"][3] > 1 - MARGIN)
+
+    pages = {}
+    for b in blocks:
+        if in_margin(b):
+            pages.setdefault(norm(b.get("text")), set()).add(b["page"])
     out = []
     for b, r in zip(blocks, roles):
         t = norm(b.get("text"))
-        if r not in ("drop", "table") and n_pages >= 3 and t and rep[t] >= max(3, 0.3 * n_pages):
+        if (r not in ("drop", "table") and n_pages >= 3 and t and in_margin(b)
+                and len(pages.get(t, ())) >= max(3, 0.3 * n_pages)):
             r = "drop"
         if r == "heading" and b["cls"] == "TOC":
             r = "body"
@@ -419,14 +452,18 @@ def postprocess_roles(blocks: list[dict], roles: list[str]) -> list[str]:
 def predict(args) -> None:
     import torch
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    ck = torch.load(args.model, map_location=dev)
-    model = build_model(ck["n_num"], ck["d_emb"]).to(dev)
-    model.load_state_dict(ck["state"])
-    model.eval()
+    models, widths = [], []
+    for path in args.model:   # several checkpoints: an ensemble that averages their probabilities
+        ck = torch.load(path, map_location=dev)
+        model = build_model(ck["n_num"], ck["d_emb"]).to(dev)
+        model.load_state_dict(ck["state"])
+        models.append(model.eval())
+        widths.append(ck["n_num"])
     embs = load_emb(args.emb)
     with open(args.out, "a" if args.append else "w") as fh:
         for d in load_docs(args.blocks, read_list(args.docs)):
-            t = to(doc_tensors(d, embs[d["doc_id"]]), dev)
+            t = [to(doc_tensors(d, embs[d["doc_id"]], w), dev) for w in widths]
+            model = models
             r, m, p = predict_doc(model, t)
             if not args.no_post:
                 r2 = postprocess_roles(d["blocks"], r)
@@ -498,11 +535,13 @@ def main() -> None:
     t.add_argument("--val-docs")
     t.add_argument("--epochs", type=int, default=15)
     t.add_argument("--lr", type=float, default=1e-3)
+    t.add_argument("--font", action="store_true", help="use the PDF font cues (blocks from fontcues.py)")
+    t.add_argument("--seed", type=int, default=SEED)
     t.add_argument("--out", required=True)
     p = sub.add_parser("predict")
     p.add_argument("--blocks", required=True)
     p.add_argument("--emb", required=True)
-    p.add_argument("--model", required=True)
+    p.add_argument("--model", required=True, nargs="+", help="one checkpoint, or several to ensemble")
     p.add_argument("--docs")
     p.add_argument("--out", required=True)
     p.add_argument("--append", action="store_true")

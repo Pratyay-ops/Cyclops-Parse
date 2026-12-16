@@ -1,7 +1,14 @@
 %%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 290, "htmlLabels": true}}}%%
 flowchart LR
-    A["📄 PDF / DOCX<br/>document"]:::io
-    subgraph PAGE["Page reading · one page at a time · GPU"]
+    A["📄 Document"]:::io
+    subgraph DOCXP["DOCX · read from the file · CPU"]
+        direction TB
+        K["Native reader<br/>paragraphs · tables · formatting<br/>in body order"]:::step
+        L["<b>Heading classifier</b><br/>gradient-boosted trees<br/>73 formatting cues"]:::new
+        M["Depth rules<br/>numbering · outline level<br/>look-alike headings"]:::step
+        K --> L --> M
+    end
+    subgraph PAGE["PDF · page reading · one page at a time · GPU"]
         direction TB
         B["Render page<br/>fit to 1664×2048"]:::step
         C["<b>Nemotron 3.5 Parse</b><br/>630.8M params · vLLM · BF16"]:::model
@@ -11,22 +18,25 @@ flowchart LR
         D -. "speculative decoding" .-> C
         G -. "closes looping blocks" .-> C
     end
-    subgraph DOC["Document structure · whole document at once"]
+    subgraph DOC["PDF · document structure · whole document at once"]
         direction TB
         E["Blocks<br/>class · box · text · page"]:::step
-        F["<b>Structure model</b><br/>0.54M params<br/>+ frozen encoder 117.7M"]:::new
+        F["<b>Structure model × 3</b><br/>seed ensemble · 0.54M params each<br/>+ frozen encoder 117.7M"]:::new
         H["role · merge · parent<br/>per block"]:::step
-        I["Assembly<br/>open-section stack"]:::step
+        I["Assembly<br/>open-section stack · numbers out of headings<br/>chart data dropped"]:::step
         E --> F --> H --> I
     end
     J["🌳 Section tree JSON<br/>nested headings · joined paragraphs<br/>merged tables · no running headers"]:::io
-    A --> B
+    A -- "DOCX" --> K
+    A -- "PDF" --> B
     C --> E
+    M --> J
     I --> J
     classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
     classDef step fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#1F2937
     classDef model fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
     classDef aux fill:#E0E7FF,stroke:#6366F1,stroke-width:1px,color:#312E81
     classDef new fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    style DOCXP fill:#FFFBEB,stroke:#FCD34D
     style PAGE fill:#F8FAFC,stroke:#CBD5E1
     style DOC fill:#F0FDF4,stroke:#86EFAC

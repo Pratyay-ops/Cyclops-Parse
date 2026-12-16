@@ -45,6 +45,28 @@ MIN_PARA_CHARS = 12      # shorter blocks are too ambiguous to place in a paragr
 TABLE_MATCH = 0.5        # share of a table block's cells found in a ground-truth table
 NUMBER_RE = re.compile(r"^\s*((?:\d+\.)*\d+|[A-Z]\.(?:\d+\.?)*|[ivxlcdm]+\.|[a-z]\))[\s.)]")
 TABLE_DIV = re.compile(r"^<div data-asset-type=")
+HEAD_NUMBER = re.compile(r"^\s*(?:(?:\d{1,3}\.)*\d{1,3}\.?|[A-Z]\.(?:\d+\.?)*|[IVXLC]+\.)\s+(?=\S)")
+CHART_KEEP = re.compile(r"^\s*(title|note|caption)\s*:\s*(.*)$")
+CHART_LABEL = re.compile(r"^\s*annotation\s*:.*?\blabel=(.*)$")
+
+
+def strip_numbering(heading: str) -> str:
+    """'8.3.1 Physical Examinations' -> 'Physical Examinations': section trees keep the number apart from the
+    heading text (the ground truth's section_number), so a number in the heading would count as extra words."""
+    out = heading.strip()
+    while (m := HEAD_NUMBER.match(out)) and m.end() < len(out):
+        out = out[m.end():]
+    return out
+
+
+def chart_text(raw: str) -> str:
+    """A chart block's readable text: its title, notes and callout labels, not the plotted data series."""
+    keep = []
+    for line in (raw or "").split("\n"):
+        m = CHART_KEEP.match(line) or CHART_LABEL.match(line)
+        if m:
+            keep.append(m.group(m.lastindex).replace("\\;", ";").strip())
+    return "\n".join(t for t in keep if t)
 
 
 # ------------------------------------------------------------------------------------------------ ground truth
@@ -207,8 +229,9 @@ def align(blocks: list[dict], gt: dict) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ assembly
-def assemble(blocks: list[dict], role, merge, parent) -> dict:
-    """Section tree in the ground-truth format from per-block predictions (lists aligned with blocks)."""
+def assemble(blocks: list[dict], role, merge, parent, clean: bool = True) -> dict:
+    """Section tree in the ground-truth format from per-block predictions (lists aligned with blocks). With clean,
+    heading numbers are moved out of the heading text and charts keep only their title, notes and labels."""
     sections = {-1: {"section_id": "root", "heading": "", "content": [], "tables": [], "children": []}}
     level = {-1: -1}
     stack = [-1]              # open sections, root first: a heading may only attach to one of them, which keeps
@@ -227,7 +250,8 @@ def assemble(blocks: list[dict], role, merge, parent) -> dict:
                 while len(stack) > 1 and level[stack[-1]] >= level.get(p, -1) + 1:
                     stack.pop()
             top = stack[-1]
-            sec = {"section_id": f"s{i}", "heading": b["text"].strip(), "content": [], "tables": [], "children": []}
+            head = strip_numbering(b["text"]) if clean else b["text"].strip()
+            sec = {"section_id": f"s{i}", "heading": head, "content": [], "tables": [], "children": []}
             sections[i] = sec
             level[i] = level[top] + 1
             sections[top]["children"].append(sec)
@@ -246,7 +270,9 @@ def assemble(blocks: list[dict], role, merge, parent) -> dict:
                 sec["tables"].append([list(r) for r in grid])
             last_kept = ("table", i)
         else:
-            text = b["text"].strip()
+            text = chart_text(b.get("raw")) if (clean and b["cls"] == "Chart") else b["text"].strip()
+            if not text:
+                continue
             if merge[i] and last_kept and last_kept[0] == "body" and sec["content"]:
                 sec["content"][-1] = sec["content"][-1].rstrip() + " " + text
             else:
@@ -363,7 +389,7 @@ def flat(blocks: list[dict]) -> dict:
     role = ["drop" if b["cls"] in ("Page-header", "Page-footer") else
             "heading" if b["cls"] in ("Title", "Section-header") else
             "table" if b["cls"] == "Table" else "body" for b in blocks]
-    return assemble(blocks, role, [0] * len(blocks), [-1] * len(blocks))
+    return assemble(blocks, role, [0] * len(blocks), [-1] * len(blocks), clean=False)
 
 
 def score_docs(args) -> None:
