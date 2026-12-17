@@ -1,12 +1,14 @@
 """Tables as grids: read HTML, write the LaTeX that Nemotron 3.5 Parse emits, and compare grids.
 
-The LaTeX matches the model's own style: `\\begin{tabular}{ccc}`, cells joined by `&`, rows ended by `\\\\`,
-header cells as `\\thead{...}`, merged cells as `\\multicolumn{n}{c}{...}` and `\\multirow{n}{*}{...}`.
-NVIDIA's latex_table_to_html reads all of these back.
+The LaTeX matches the model's own style (counted over 1,303 tables it wrote): `\\begin{tabular}{ccc}`, cells
+joined by `&`, rows ended by `\\\\`, header cells as `\\thead{...}`, bold cells as `**...**`, empty cells as
+`\\mbox{}`, merged cells as `\\multicolumn{n}{c}{...}` and `\\multirow{n}{*}{...}`, footnote markers as
+`<sup>...</sup>`, and `\\&`, `\\%`, `\\_`, `\\#`, `\\$`, `\\textless{}`, `\\textgreater{}` for special characters.
+NVIDIA's latex_table_to_html reads all of these back to the same cell text.
 """
 import re
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 from .groundtruth import key
 
@@ -15,6 +17,26 @@ _SPACE = re.compile(r"\s+")
 
 def _cell_text(cell) -> str:
     return _SPACE.sub(" ", cell.get_text(" ", strip=True)).strip()
+
+
+def _cell_rich(cell) -> str:
+    """The cell as the model writes it: escaped text with superscripts and subscripts kept as <sup>/<sub>. Pieces are
+    joined with single spaces exactly like _cell_text, so both give the same words."""
+    parts = []
+
+    def walk(node):
+        for child in node.children:
+            if isinstance(child, NavigableString):
+                if type(child) is NavigableString and child.strip():
+                    parts.append(_escape(_SPACE.sub(" ", child.strip())))
+            elif child.name in ("sup", "sub"):
+                inner = _SPACE.sub(" ", child.get_text(" ", strip=True)).strip()
+                if inner:
+                    parts.append(f"<{child.name}>{_escape(inner)}</{child.name}>")
+            else:
+                walk(child)
+    walk(cell)
+    return " ".join(parts)
 
 
 def _is_bold(cell) -> bool:
@@ -46,7 +68,8 @@ def html_to_grid(html: str) -> list[list[dict]]:
             continue
         cells = []
         for td in tr.find_all(["td", "th"], recursive=False):
-            cells.append({"text": _cell_text(td), "colspan": max(1, int(td.get("colspan", 1) or 1)),
+            cells.append({"text": _cell_text(td), "rich": _cell_rich(td),
+                          "colspan": max(1, int(td.get("colspan", 1) or 1)),
                           "rowspan": max(1, int(td.get("rowspan", 1) or 1)), "header": td.name == "th",
                           "bold": _is_bold(td)})
         if cells:
@@ -86,11 +109,13 @@ def expand(rows: list[list[dict]]) -> list[list[str]]:
 
 
 def _escape(text: str) -> str:
-    text = text.replace("\\", r"\backslash ")
+    text = text.replace("\\", "\x00")   # placeholder, so the backslashes added below are not escaped again
     for ch in "&%$_#":
         text = text.replace(ch, "\\" + ch)
-    # Literal angle brackets would be read as HTML tags; NVIDIA's reader decodes these two commands.
-    return text.replace("<", r"\textless ").replace(">", r"\textgreater ")
+    # Literal angle brackets would be read as HTML tags (the cell comes back empty). The model writes these forms;
+    # "\textless " with a space is not one of them and comes back with a stray space.
+    text = text.replace("<", r"\textless{}").replace(">", r"\textgreater{}")
+    return text.replace("\x00", r"\textbackslash{}")
 
 
 def grid_to_latex(rows: list[list[dict]]) -> str:
@@ -112,8 +137,12 @@ def grid_to_latex(rows: list[list[dict]]) -> str:
                 out.append("")
                 c += 1
                 continue
-            body = _escape(cell["text"])
-            if cell["header"] and body:
+            body = cell["rich"] if "rich" in cell else _escape(cell["text"])
+            if not body:
+                body = "\\mbox{}"
+            elif cell.get("bold") and not cell["header"]:
+                body = f"**{body}**"
+            if cell["header"]:
                 body = f"\\thead{{{body}}}"
             if cell["rowspan"] > 1:
                 body = f"\\multirow{{{cell['rowspan']}}}{{*}}{{{body}}}"

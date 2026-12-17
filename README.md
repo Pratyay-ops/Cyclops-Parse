@@ -62,10 +62,64 @@ flowchart LR
 
 ## Using the released pipeline
 
-The release (document structure models, sentence encoder, DOCX heading classifier, repetition guard, results and a
-model card) is published separately on the Hugging Face Hub; the page parser is NVIDIA's unchanged Nemotron 3.5
-Parse. See *Results* for why the fine-tuned parser is not the default (its weights are published on a separate
-branch of the release).
+The release, **Cyclops Parse**, is published separately on the Hugging Face Hub: one `model.safetensors` holding the
+fine-tuned page parser (NVIDIA Nemotron 3.5 Parse, fine-tuned), the document structure models, their sentence
+encoder and the DOCX heading classifiers, with a model card and results.
+
+`parse_finetune.document` is the launcher: give it PDF and DOCX files and it writes one section tree per file. It
+does the document-level work around the model: page rendering, calling the parser, the structure ensemble and
+assembly for PDFs, and the native reader for DOCX files.
+
+```bash
+uv sync --extra structure --extra docx
+hf download <owner>/<release repo> --local-dir ./release
+export PARSE_WEIGHTS=./release                       # or the repo id itself
+
+# DOCX only: no GPU, no parser server
+uv run parse-document a.docx b.docx --out-dir trees/ --docx-cue off
+
+# PDF (and DOCX with the page cue): serve the release's parser once (repetition guard on, under the watchdog)
+export WORK=/path/to/work VLLM_IMAGE=<vllm image with Nemotron Parse support>
+uv run --extra structure python -m parse_finetune.package serving ./release --out ./release-parser
+REP_GUARD=1 scripts/serve_vllm.sh ./release-parser parse 8201
+uv run parse-document report.pdf protocol.docx --out-dir trees/ --url http://127.0.0.1:8201
+```
+
+PDF pages are sent to the server 8 at a time (`--concurrency`). DOCX files are read natively; with `--docx-cue auto`
+(the default) a DOCX file is also rendered with LibreOffice and read like a PDF when the release holds the cue
+classifier and `soffice` is installed, and the headings that route finds become a cue for the DOCX classifier (if
+that route fails, the file is read without the cue). A file that fails is reported and the rest go on; the exit
+code is 1 if any file failed. In the older release layout the DOCX classifier is a Python pickle, which runs
+code when loaded: point `--weights` only at a release you trust. The single-file layout below has no pickle.
+
+### Single-file release
+
+`parse_finetune.package` puts the whole model in one `model.safetensors`: the parser's tensors under their own names,
+the structure models (`docstruct.seed<i>.*`), their sentence encoder (`docstruct.encoder.*`) and the DOCX classifier's
+gradient-boosted trees as flat arrays (`docx.head.*`, `docx.depth.*`; optionally a second classifier trained with the
+page-route heading cue, `docxcue.*`), with the parser's config, tokenizer, code and licence files beside it. `check` reads every part back and compares it with its source; the trees give
+scikit-learn's own probabilities.
+
+```bash
+uv run --extra structure --extra docx python -m parse_finetune.package pack --parser ./parser \
+    --docstruct docstruct.pt docstruct_seed2.pt docstruct_seed3.pt --encoder ./encoder --docx docx_reader.pkl \
+    --docx-cue docx_reader_cue.pkl --drafter ./parser/dflash2 --out ./release
+uv run --extra structure --extra docx python -m parse_finetune.package check ./release --parser ./parser \
+    --docstruct docstruct.pt docstruct_seed2.pt docstruct_seed3.pt --encoder ./encoder --docx docx_reader.pkl \
+    --docx-cue docx_reader_cue.pkl
+
+# vLLM's Nemotron Parse loader refuses tensors it does not know, so serve a parser-only copy of the file
+uv run --extra structure python -m parse_finetune.package serving ./release --out ./release-parser
+REP_GUARD=1 scripts/serve_vllm.sh ./release-parser parse 8201
+uv run parse-document report.pdf protocol.docx --out-dir trees/ --weights ./release
+```
+
+The launcher reads the DOCX classifier from the file directly and unpacks the structure models once into
+`$PARSE_CACHE` (default `~/.cache/parse-document`); the parser's post-processing code comes from the release folder.
+On the test documents the single file gives the same section trees as the separate files.
+
+<details>
+<summary>The same steps one by one (for batch runs over a work folder)</summary>
 
 ```bash
 hf download nvidia/Nemotron-3.5-Parse --revision b2df0e5fcedd292f502e92255d5d3db5b8070685 --local-dir ./parse35
@@ -93,6 +147,8 @@ uv run --extra structure python -m parse_finetune.docstruct_model predict --bloc
 uv run python -m parse_finetune.docstruct assemble --blocks blocks.jsonl --pred pred.jsonl --out-dir trees/
 ```
 
+</details>
+
 Each `trees/<doc>.json` is `{"section_objects": [{"heading", "content", "tables": [{"html_content"}], "children"}]}`,
 the same shape as the ground truth, so `evaluate.py` and `docstruct.py score` read it directly. The parser answers
 OpenAI-compatible chat requests with the default prompt
@@ -108,7 +164,8 @@ documents (protocols, procedures, consent forms) its typical errors are labellin
 |---|---|
 | Running headers and footers come back as body text | Blocks repeated in the top/bottom zones across pages, absent from the ground-truth body, become `Page-header` / `Page-footer` |
 | Headings are missed, or body lines are tagged as headings | Blocks matching a ground-truth heading become `Section-header`; headings the ground truth holds as body text become `Text` |
-| Table content differs from the ground truth, or a table is read as text | Table blocks take the ground-truth rows printed on that page (in the model's own LaTeX style); runs of text blocks made of one table's cells become a `Table` |
+| Table content differs from the ground truth, or a table is read as text | Table blocks take the ground-truth rows printed on that page, checked against the page's PDF text layer so no row the page does not print is taught, in the model's own markup (`\textless{}`, `<sup>`, `**bold**`, `\mbox{}` for empty cells); runs of text blocks made of one table's cells become a `Table` |
+| Text is read as a table (key-value forms, lists laid out in columns) | A `Table` block whose cells the ground truth holds as body text becomes one `Text` block, a line per row (one block per row taught the model to break real tables into runs of short blocks) |
 
 Everything else keeps the base model's own text, boxes and reading order ("change only what is wrong"), which keeps
 the targets close to the model's own distribution.
@@ -126,6 +183,8 @@ the targets close to the model's own distribution.
 
 ```
 parse_finetune/
+  document.py     the launcher: PDF/DOCX files in, one section tree each out (`parse-document`)
+  package.py      the single-file release: pack, check, and the parser-only folder vLLM serves
   pages.py        render DOCX/PDF to page images (fit to 1664x2048, like the endpoint) and read the text layer
   predict.py      run a served model over pages and keep its raw output (resumable)
   blocks.py       parse raw output into blocks and write blocks back as a target
@@ -395,9 +454,19 @@ classifier placed headings worse in cross-validation and is not used.
 Training labels come from aligning paragraphs to the ground-truth tree (table-of-contents lines are never labels).
 `--prefer` weights documents whose labels follow the target convention (here the independently labelled ones) ×3.
 
+**Page-route heading cue.** The same file rendered to PDF and read by the parser and the structure model finds
+headings by how they look on the page. A paragraph whose text matches one of those headings (fuzzy ratio ≥ 85,
+numbering removed) gets one more cue, and a second classifier is trained with it. Its training cues must come from
+structure models that never saw the document (here a three-way split of the training documents), or the classifier
+learns to trust the cue more than it deserves. In nested cross-validation on the 19 independently labelled DOCX
+documents the cue adds 0.8 heading points (95% interval +0.2 to +1.5) and 2.9 hierarchy points (interval includes
+zero). Taking the page route's headings outright instead was worse (hierarchy −2.6 to −4.5).
+
 ```bash
 uv run --extra docx python -m parse_finetune.docx_reader train --dataset $DATASET --docs train_docs.txt \
     --prefer independent_docs.txt --out docx_reader.pkl
+uv run --extra docx python -m parse_finetune.docx_reader train --dataset $DATASET --docs train_docs.txt \
+    --prefer independent_docs.txt --visual blocks.jsonl --visual-pred out_of_sample_pred.jsonl --out docx_reader_cue.pkl
 uv run --extra docx python -m parse_finetune.docx_reader score --dataset $DATASET --model docx_reader.pkl \
     --docs heldout_docs.txt --rows rows.json
 ```
@@ -410,64 +479,63 @@ train 50 / validation 79 / test 80). Scores are means over documents; Hierarchy 
 under the right parent heading. "Reference" is the incumbent pipeline. No step of this pipeline uses an LLM.
 
 **Independent ground truth, 50 documents, cross-validated** (each document scored by models trained without it;
-this is the only set that measures accuracy rather than agreement with the incumbent)
+this is the only set that measures accuracy rather than agreement with the incumbent). A document with nothing to
+score for a metric (no body text, no headings, no tables) is left out of that metric's mean.
 
 | | Text | Word F1 | Heading | Table | Hierarchy |
 |---|---|---|---|---|---|
-| Nemotron 3.5 Parse, flat page output | 0.873 | 0.895 | 0.830 | 0.661 | 0.480 |
-| Previous release: + one structure model | 0.876 | 0.898 | 0.852 | 0.651 | 0.615 |
-| **This release** (DOCX reader + three-seed structure ensemble) | **0.930** | **0.941** | **0.858** | **0.657** | **0.682** |
-| Reference | 0.934 | 0.937 | 0.929 | 0.685 | 0.760 |
-| This release − reference, 95% bootstrap interval | −0.004 [−0.032, +0.040] | +0.005 [−0.017, +0.042] | −0.071 [−0.111, −0.039] | −0.028 [−0.053, −0.005] | −0.078 [−0.159, +0.011] |
+| Nemotron 3.5 Parse, flat page output | 0.870 | 0.913 | 0.830 | 0.661 | 0.480 |
+| Previous release (unchanged parser + DOCX reader + structure ensemble) | 0.928 | 0.961 | 0.858 | 0.657 | 0.682 |
+| **Cyclops Parse** (fine-tuned parser + retrained structure ensemble + DOCX reader with page cue) | **0.930** | **0.961** | **0.862** | **0.664** | **0.689** |
+| Reference | 0.932 | 0.956 | 0.929 | 0.685 | 0.760 |
+| Cyclops − previous, 95% bootstrap interval | +0.002 [−0.003, +0.007] | +0.000 [−0.002, +0.003] | +0.004 [−0.019, +0.027] | **+0.007 [+0.002, +0.016]** | +0.007 [−0.019, +0.035] |
+| Cyclops − reference | −0.003 [−0.031, +0.042] | +0.005 [−0.017, +0.043] | −0.067 [−0.102, −0.037] | −0.021 [−0.048, +0.002] | −0.071 [−0.157, +0.018] |
 
-| By source type | Text | Word F1 | Heading | Table | Hierarchy |
+| By source type (Cyclops) | Text | Word F1 | Heading | Table | Hierarchy |
 |---|---|---|---|---|---|
-| DOCX (19), DOCX reader | **0.919** | **0.957** | 0.862 | 0.804 | 0.739 |
+| DOCX (19), DOCX reader with page cue | 0.919 | 0.957 | 0.874 | 0.804 | 0.739 |
 | DOCX (19), reference | 0.901 | 0.928 | 0.942 | 0.816 | 0.879 |
-| PDF (31), parser + structure ensemble | 0.936 | 0.932 | 0.855 | 0.555 | 0.646 |
-| PDF (31), reference | 0.954 | 0.942 | 0.920 | 0.593 | 0.685 |
+| PDF (31), fine-tuned parser + structure ensemble | 0.937 | 0.963 | 0.854 | 0.567 | 0.657 |
+| PDF (31), reference | 0.952 | 0.973 | 0.920 | 0.593 | 0.685 |
 
 **Test set, 80 documents** (ground truth is the incumbent's approved output, so these scores measure agreement with
-it; this is the test set's second run, the first being the previous release, and nothing was tuned on it)
+it; this is the test set's third run and nothing was tuned on it)
 
 | | Text | Word F1 | Heading | Table | Hierarchy |
 |---|---|---|---|---|---|
-| Nemotron 3.5 Parse, flat page output (+ guard) | 0.941 | 0.965 | 0.823 | 0.916 | 0.480 |
-| Previous release: + one structure model | 0.940 | 0.964 | 0.881 | 0.923 | 0.744 |
-| Fine-tuned parser + guard + one structure model | 0.937 | 0.964 | 0.868 | 0.927 | 0.724 |
-| **This release** | **0.961** | **0.977** | **0.885** | **0.957** | **0.765** |
-| — DOCX (50), DOCX reader | 0.986 | 0.993 | 0.923 | 0.994 | 0.852 |
-| — PDF (30), parser + structure ensemble | 0.919 | 0.949 | 0.822 | 0.906 | 0.623 |
+| Previous release | 0.957 | 0.975 | 0.886 | 0.957 | 0.766 |
+| **Cyclops Parse** | **0.961** | **0.977** | 0.882 | **0.960** | 0.760 |
 | Reference | 0.991 | 0.995 | 0.989 | 0.997 | 0.945 |
+| Cyclops − previous, 95% interval | **+0.004 [+0.000, +0.008]** | **+0.002 [+0.000, +0.004]** | −0.004 [−0.022, +0.010] | +0.003 [−0.007, +0.016] | −0.006 [−0.025, +0.009] |
+
+**Forgetting**: on 200 held-out pages of NVIDIA's own training data the fine-tuned parser stays within 1 point of the
+base model on every score (text −0.3, words −0.2, table cells −0.7, layout −0.9) and no page hits the token limit.
 
 What we learned:
 - **Reading DOCX natively beats page parsing** and, on independently labelled documents, beats the reference on
-  body text (+1.8 points) and words (+2.9). Headings and hierarchy remain behind it.
-- **Against the reference** on the independent set, this release ties on text and words (both intervals include
-  zero) and trails on headings (−7.1 points), tables (−2.8) and hierarchy (−7.8, interval includes zero). Much of
-  the heading gap is labelling convention: some documents mark a bold run-in phrase ("**Purpose:** The purpose of
-  …") or a cover-page label as a heading and others do not (in the independently labelled PDFs only about one bold
-  run-in phrase in seven is a heading), which formatting alone cannot predict.
+  body text (+1.8 points) and words (+2.9). The page-route heading cue adds 0.8 heading points on DOCX files.
+- **Against the reference** on the independent set, Cyclops ties on text and words and trails on headings (−6.7
+  points), tables (−2.1) and hierarchy (−7.1, interval includes zero). Most of the heading gap is labelling
+  convention: some documents mark a short "Label:" line, a bold run-in phrase or a cover-page label as a heading
+  and others do not (only 21–29% of short lines ending in a colon are ground-truth headings), which formatting
+  alone cannot predict. With perfect structure decisions on the parser's blocks PDF headings would reach 0.959.
+- **The parser's training targets decided whether fine-tuning helped.** Early runs lost table accuracy because a
+  table target kept every ground-truth row between the first and last match on a page, so 17% of table targets held
+  rows the page did not print and the model learned to invent table text. Checking rows against the PDF text layer
+  fixed that. Converting tables the ground truth holds as body text into one text block per row then taught the
+  model to break real tables into runs of short blocks; one block per converted table fixed that.
+- **Weight-space interpolation keeps the gain without forgetting.** Each full fine-tune failed the 1-point
+  forgetting gate on NVIDIA's held-out pages and looped on a few pages; 70% of the way from the base weights passes
+  it and keeps most of the table gain.
+- **The structure ensemble's seed-to-seed spread (1–2 heading points) is as large as the parser's effect on
+  headings**: averaged over three ensembles each, the fine-tuned parser raises PDF headings by 2.7 points (every
+  fine-tuned ensemble above every unchanged one, per-document interval −1.0 to +7.9) and PDF table cells by 1.2
+  (+0.3 to +2.6). The previous release's ensemble was the best of several tried on these documents, so against it
+  the heading gain shrinks to +0.4.
 - **Output conventions moved text scores more than any model change**: moving numbers out of headings, dropping
   chart data series and keeping repeated form fields raised text similarity from 0.876 to 0.916.
-- **Fine-tuning the page parser barely helps** on documents labelled independently of the incumbent (all scores
-  within 1.3 points of the base model) and gains nothing on the test set; most of its validation gain was learning the
-  incumbent's labelling conventions. With 30% replay of NVIDIA's open data, general-document scores stay within about
-  1 point of the base model (without replay, tables fell 3.4 points); the final run still narrowly failed the 1-point
-  forgetting gate on tables and layout.
-- **Fine-tuned checkpoints loop on fragile pages** (token-level repetition to the token limit), even with
-  speculative decoding off. The repetition guard removes the loops for base and fine-tuned models at no throughput
-  cost.
-- **The page-at-a-time limit is the larger problem for PDFs**: on PDFs the structure ensemble lifts hierarchy over
-  the flat parser output by 11 points (independent set, 0.540 to 0.646) and 27 points (test set, 0.356 to 0.623);
-  headings gain 7 points on the independent set and lose 1.4 on the test set. The parser stays unchanged, so this
-  brings no forgetting and no slowdown.
-- **Speed**: with the guard, the fine-tuned and base parsers run at the same throughput on one GB10 (1.23 vs 1.25
-  pages/s on long documents, 1.89 vs 1.89 on general pages, measured back to back). The DOCX reader needs no GPU.
-
-The released configuration is therefore the DOCX reader for DOCX files and, for PDFs, NVIDIA's unchanged parser +
-the repetition guard + the three-seed structure ensemble; the fine-tuned parser weights are published separately as
-an experimental artefact.
+- **The repetition guard** removes token-level loops for base and fine-tuned models at no throughput cost; loops of
+  longer phrases (7 tokens and more) can still slip past its 1–5-token window.
 
 ## Release gates
 

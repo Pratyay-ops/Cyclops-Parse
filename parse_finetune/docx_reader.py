@@ -5,7 +5,9 @@ parsing: body paragraphs and tables come straight from the file in document orde
 table-of-contents fields are not body content). Only half of real headings use Word heading styles, so headings are
 found by a gradient-boosted classifier over each paragraph's formatting and its neighbours' (style and outline level,
 bold, size rank, capitals, centring, keep-with-next, page break before, spacing, typed and automatic numbering
-depth, length, punctuation, position), optionally with the page parser's visual heading cue. Each heading is placed
+depth, length, punctuation, position), optionally with the page route's heading cue: the file rendered to PDF and
+read by the page parser and the document structure model, a paragraph is cued when its text matches a heading that
+route found (fuzzy ratio >= CUE_MATCH). Each heading is placed
 in the tree by rules (rule_depths): typed numbering, automatic numbering level, outline level, size rank, else the
 level of an earlier heading that looks the same. A learned depth classifier is kept for comparison (depth_mode
 "learned") but places headings worse in cross-validation. Labels come from aligning paragraphs to the ground-truth
@@ -16,7 +18,9 @@ Needs python-docx and scikit-learn (the `docx` extra).
 
 Usage:
   python -m parse_finetune.docx_reader train --dataset DATASET --docs train_docs.txt --out docx_model.pkl \
-      [--prefer independent_docs.txt] [--visual WORK/docstruct/blocks.jsonl]
+      [--prefer independent_docs.txt] [--visual WORK/docstruct/blocks.jsonl [--visual-pred PRED.jsonl]]
+  --visual takes the page route's blocks of the rendered files; with --visual-pred (structure model predictions,
+  out-of-sample for training documents) the cue is the blocks predicted as headings, else the parser's heading classes.
   python -m parse_finetune.docx_reader read --model docx_model.pkl --docx FILE.docx [...] --out-dir trees/
   python -m parse_finetune.docx_reader score --dataset DATASET --model docx_model.pkl --docs docs.txt
 """
@@ -41,6 +45,7 @@ from .pages import doc_id
 NUM_TEXT = re.compile(r"^\s*((?:\d+\.)*\d+|[A-Z](?:\.\d+)*)[.)]?\s+\S")
 TOC_LINE = re.compile(r"(\t\s*\d+\s*$)|(\.{4,}\s*\d+\s*$)|(…+\s*\d+\s*$)")   # "Safety Evaluation<tab>4"
 HEADING_MATCH = 90
+CUE_MATCH = 85      # the page route's headings are matched to paragraphs as the heading score matches headings
 MAX_DEPTH = 5
 
 
@@ -149,9 +154,19 @@ def _own(it: dict, visual: bool) -> list[float]:
             float(it["starts_lower"]), float(it["n_chars"] < 120 and not it["ends_punct"]), float(visual), 0.0]
 
 
-def features(items: list[dict], visual_keys: set[str] | None = None) -> np.ndarray:
-    vis = [it["kind"] == "para" and visual_keys is not None and G.heading_key(it["text"]) in visual_keys
-           for it in items]
+def cued(items: list[dict], cue_keys) -> list[bool]:
+    """Paragraphs whose text matches one of the page route's heading keys."""
+    keys = [k for k in (cue_keys or ()) if k]
+    out = []
+    for it in items:
+        k = G.heading_key(it["text"]) if it["kind"] == "para" else ""
+        out.append(bool(k and keys and process.extractOne(k, keys, scorer=fuzz.ratio, score_cutoff=CUE_MATCH)))
+    return out
+
+
+def features(items: list[dict], visual_keys=None) -> np.ndarray:
+    """visual_keys: the page route's heading keys for this document (a model trained with the cue needs them)."""
+    vis = cued(items, visual_keys) if visual_keys is not None else [False] * len(items)
     own = [_own(it, v) for it, v in zip(items, vis)]
     pad = [0.0] * len(own[0]) if own else []
     n = len(items)
@@ -297,13 +312,23 @@ class DocxModel:
         return is_h, rule_depths(items, is_h)
 
 
-def _visual(path: str | None) -> dict:
+def _visual(path: str | None, pred: str | None = None) -> dict:
+    """The page route's heading keys per document: blocks predicted as headings (pred), else heading classes."""
     out = {}
     if path:
+        roles = None
+        if pred:
+            with open(pred) as fh:
+                roles = {r["doc_id"]: r["role"] for r in map(json.loads, fh)}
         for line in open(path):
             r = json.loads(line)
-            out[r["doc_id"]] = {G.heading_key(b["text"]) for b in r["blocks"]
-                                if b["cls"] in ("Title", "Section-header")}
+            if roles is not None:
+                if r["doc_id"] not in roles:
+                    continue
+                keep = [role == "heading" for role in roles[r["doc_id"]]]
+            else:
+                keep = [b["cls"] in ("Title", "Section-header") for b in r["blocks"]]
+            out[r["doc_id"]] = {G.heading_key(b["text"]) for b, k in zip(r["blocks"], keep) if k}
     return out
 
 
@@ -317,7 +342,7 @@ def _read_list(path):
 
 def train(args) -> None:
     ds = Path(args.dataset)
-    man, vis = _manifest(ds), _visual(args.visual)
+    man, vis = _manifest(ds), _visual(args.visual, args.visual_pred)
     preferred = set(_read_list(args.prefer)) if args.prefer else set()
     docs, weights = [], []
     for did in _read_list(args.docs):
@@ -326,7 +351,7 @@ def train(args) -> None:
             continue
         items = read_items(ds / m["file_source"])
         h, dp = labels(items, ds / m["file_ground_truth"])
-        docs.append((features(items, vis.get(did) if args.visual else None), h, dp))
+        docs.append((features(items, vis.get(did, set()) if args.visual else None), h, dp))
         weights.append(args.prefer_weight if did in preferred else 1.0)
     model = DocxModel().fit(docs, weights)
     model.uses_visual = bool(args.visual)
@@ -337,7 +362,7 @@ def train(args) -> None:
 def score(args) -> None:
     from .evaluate import from_sections, score as score_doc
     ds = Path(args.dataset)
-    man, vis = _manifest(ds), _visual(args.visual)
+    man, vis = _manifest(ds), _visual(args.visual, args.visual_pred)
     model = DocxModel.load(args.model)
     rows = []
     for did in _read_list(args.docs):
@@ -345,7 +370,7 @@ def score(args) -> None:
         if not m or m["source_ext"] != ".docx":
             continue
         items = read_items(ds / m["file_source"])
-        h, dp = model.predict(features(items, vis.get(did) if model.uses_visual else None), items)
+        h, dp = model.predict(features(items, vis.get(did, set()) if model.uses_visual else None), items)
         tree = assemble(items, h, dp)
         gt_doc = json.load(open(ds / m["file_ground_truth"]))
         gt = from_sections(gt_doc)
@@ -386,7 +411,8 @@ def main() -> None:
     t = sub.add_parser("train")
     t.add_argument("--dataset", required=True)
     t.add_argument("--docs", required=True)
-    t.add_argument("--visual")
+    t.add_argument("--visual", help="page-route blocks of the rendered files (docstruct blocks output)")
+    t.add_argument("--visual-pred", help="structure model predictions for those blocks: cue = predicted headings")
     t.add_argument("--prefer", help="documents whose labels follow the target convention (e.g. the independently "
                                     "labelled ones); their paragraphs get --prefer-weight")
     t.add_argument("--prefer-weight", type=float, default=3.0)
@@ -396,6 +422,7 @@ def main() -> None:
     s.add_argument("--model", required=True)
     s.add_argument("--docs", required=True)
     s.add_argument("--visual")
+    s.add_argument("--visual-pred")
     s.add_argument("--rows")
     s.add_argument("--out-dir")
     r = sub.add_parser("read")

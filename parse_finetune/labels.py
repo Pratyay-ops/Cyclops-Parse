@@ -9,7 +9,13 @@ Corrections, in order:
      becomes Section-header; a Section-header the ground truth holds only as body text becomes Text.
   3. Tables: a Table block's content is replaced by the ground-truth rows printed on that page (written in the
      model's LaTeX style) when it matches a ground-truth table well enough; a run of text blocks made of one
-     table's cells becomes a single Table block.
+     table's cells becomes a single Table block. "Printed on that page" is judged by the page's PDF text layer:
+     rows are placed only when their words are on the page (each page word used once), and a replacement must be
+     at least as grounded as the base table. Without that check, rows of multi-page tables full of 'X' cells were
+     packed into one page's target and the model learned to write table text that is not in the image.
+     A Table block whose cells the ground truth holds as body text (not as table cells) becomes Text, one block per
+     row in the words the model read: the ground truth's convention for what is a table, which the base model and
+     reference readers both over-apply (300 tables against 169 on the 50 independently labelled documents).
 Pages are flagged for review instead of changed when a match is uncertain, and pages whose base output hit the
 token limit are excluded.
 
@@ -37,8 +43,13 @@ from .pages import doc_id
 PROMPT = "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
 TOP, BOTTOM = 0.12, 0.88                 # header / footer zones, as fractions of the page height
 HEADING_MATCH = 90
-TABLE_CELL_MATCH = 0.6                   # share of a ground-truth row's cells that must appear in the block
+ROW_GROUND = 0.8                         # share of a ground-truth row's words that must be on the page to place it
+TABLE_GROUND = 0.9                       # a replacement table must have at least this share of its words on the page
+GROUND_SLACK = 0.02                      # ... and be no less grounded than the base table it replaces, within this
+GENERIC = {"x", "yes", "no", "na", "nd", "tbd", "ok", "n/a"}   # filler cells that cannot place a row on a page
 TABLE_ACCEPT = 0.5                       # minimum cell F1 between the base table and the replacement
+TABLE_AS_TEXT = 0.5                      # a Table block becomes text when this much larger a share of its cells
+                                         # is ground-truth body text than ground-truth table cells
 TEXT_AS_TABLE_COVER = 0.8                # share of a text block's words that must be one table's cell words
 PAGE_NUMBER = re.compile(r"^(page\s*)?#+(\s*(of|/)\s*#+)?$")
 LEADER = re.compile(r"(\.{4,}|…{2,}|_{4,}|(\s\.){3,})")
@@ -118,7 +129,7 @@ def slice_rows(rows: list[list[dict]], keep: list[int]) -> list[list[dict]]:
                 for dc in range(cell["colspan"]):
                     origin[(r + dr, c + dc)] = (r, c, cell)
             c += cell["colspan"]
-    empty = {"text": "", "colspan": 1, "rowspan": 1, "header": False}
+    empty = {"text": "", "rich": "", "colspan": 1, "rowspan": 1, "header": False, "bold": False}
     out = []
     for pos, r in enumerate(keep):
         new_row = []
@@ -134,19 +145,70 @@ def slice_rows(rows: list[list[dict]], keep: list[int]) -> list[list[dict]]:
                    and origin.get((r + span, c), (None, None))[:2] == (r0, c0)):
                 span += 1
             # A span cut off by the slice keeps its text only where it starts.
-            new_row.append({"text": cell["text"] if r0 == r else "", "colspan": cell["colspan"], "rowspan": span,
-                            "header": cell.get("header", False)})
+            starts_here = r0 == r
+            new_row.append({"text": cell["text"] if starts_here else "",
+                            "rich": cell.get("rich", T._escape(cell["text"])) if starts_here else "",
+                            "colspan": cell["colspan"], "rowspan": span, "header": cell.get("header", False),
+                            "bold": cell.get("bold", False) and starts_here})
         out.append(new_row)
     return out
 
 
-def match_rows(grid: list[list[dict]], cell_keys: Counter) -> list[int]:
-    hits = []
+def row_tokens(row: list[dict]) -> Counter:
+    return Counter(w for c in row for w in G.toks(c["text"]))
+
+
+def distinctive(tokens: Counter) -> bool:
+    """A row with at least one word that is not a common filler cell ('X', 'Yes', 'N/A', single characters)."""
+    return any(len(w) > 1 and w not in GENERIC for w in tokens)
+
+
+def share_on_page(tokens: Counter, pool: Counter) -> float:
+    n = sum(tokens.values())
+    return sum((tokens & pool).values()) / n if n else 1.0
+
+
+def grid_grounding(grid: list[list[dict]], pool: Counter) -> float:
+    """Share of a grid's words that are on the page (multiset: each page word counts once)."""
+    return share_on_page(Counter(w for row in grid for w in row_tokens(row).elements()), pool)
+
+
+def printed_rows(grid: list[list[dict]], pool: Counter) -> list[list[int]]:
+    """Runs of consecutive ground-truth rows printed on this page, judged by the page's own words (`pool`).
+
+    Rows with distinctive words are placed first, each consuming the page words it uses, so the same few cells
+    ('X', '1', 'Yes') cannot place rows from other pages of a multi-page table. Filler-only rows are then accepted
+    between placed rows when their words are still left on the page. A run starts and ends with a distinctive row.
+    """
+    remaining = pool.copy()
+    state: list[str | None] = []   # "distinct" | "generic" (placed), None (empty row), "" (not on this page)
+    for row in grid:
+        tk = row_tokens(row)
+        if not tk:
+            state.append(None)
+        elif distinctive(tk) and share_on_page(tk, remaining) >= ROW_GROUND:
+            remaining -= tk
+            state.append("distinct")
+        else:
+            state.append("" if distinctive(tk) else "generic?")
     for r, row in enumerate(grid):
-        keys = [G.key(c["text"]) for c in row if G.key(c["text"])]
-        if keys and sum(1 for k in keys if k in cell_keys) / len(keys) >= TABLE_CELL_MATCH:
-            hits.append(r)
-    return hits
+        if state[r] == "generic?":
+            tk = row_tokens(row)
+            if share_on_page(tk, remaining) >= ROW_GROUND:
+                remaining -= tk
+                state[r] = "generic"
+            else:
+                state[r] = ""
+    runs, cur = [], []
+    for r, s in enumerate(state + [""]):
+        if s == "":
+            placed = [i for i in cur if state[i] == "distinct"]
+            if placed:
+                runs.append(list(range(placed[0], placed[-1] + 1)))
+            cur = []
+        else:
+            cur.append(r)
+    return runs
 
 
 def cell_f1(a: Counter, b: Counter) -> float:
@@ -154,31 +216,72 @@ def cell_f1(a: Counter, b: Counter) -> float:
     return 2 * inter / (sum(a.values()) + sum(b.values())) if a and b else 0.0
 
 
-def gt_rows_for(base_keys: Counter, gt_grids: list[list[list[dict]]]) -> tuple[int, list[int]] | None:
-    """The ground-truth table and rows that best explain a set of cell texts seen on the page."""
+def gt_rows_for(base_keys: Counter, gt_grids: list[list[list[dict]]], pool: Counter) -> tuple[int, list[int]] | None:
+    """The ground-truth table and run of rows printed on this page that best explain the cells the model read."""
     best = None
     for t, grid in enumerate(gt_grids):
-        rows = match_rows(grid, base_keys)
-        if not rows:
-            continue
-        lo, hi = min(rows), max(rows)
-        keep = list(range(lo, hi + 1))
-        if grid and any(c.get("header") for c in grid[0]) and 0 not in keep:
-            head = [G.key(c["text"]) for c in grid[0] if G.key(c["text"])]
-            if head and sum(1 for k in head if k in base_keys) / len(head) >= TABLE_CELL_MATCH:
-                keep = [0] + keep
-        covered = Counter(G.key(c["text"]) for r in keep for c in grid[r] if G.key(c["text"]))
-        f1 = cell_f1(covered, base_keys)
-        if best is None or f1 > best[0]:
-            best = (f1, t, keep)
+        for keep in printed_rows(grid, pool):
+            if (grid and any(c.get("header") for c in grid[0]) and 0 not in keep
+                    and share_on_page(row_tokens(grid[0]), pool) >= ROW_GROUND):
+                keep = [0] + keep   # a repeated header row printed on this page
+            covered = Counter(G.key(c["text"]) for r in keep for c in grid[r] if G.key(c["text"]))
+            f1 = cell_f1(covered, base_keys)
+            if best is None or f1 > best[0]:
+                best = (f1, t, keep)
     if best is None or best[0] < TABLE_ACCEPT:
         return None
     return best[1], best[2]
 
 
+def table_is_text(base_keys: Counter, gt_cell_keys: Counter, gt_body_key: str) -> bool:
+    """The ground truth holds this 'table' as body text: its cells are far more often body text than table cells."""
+    keys = list(base_keys.elements())
+    if len(keys) < 2:
+        return False
+    in_table = sum(1 for k in keys if k in gt_cell_keys) / len(keys)
+    in_body = sum(1 for k in keys if f" {k} " in gt_body_key) / len(keys)
+    return in_body - in_table >= TABLE_AS_TEXT
+
+
+def rows_as_text(b: Block, grid: list[list[dict]]) -> list[Block]:
+    """One Text block in the table's box, one line per non-empty row, in the words the model read.
+
+    A block per row would teach long runs of near-identical short blocks stacked down the page, a shape the
+    fine-tuned model can fall into a loop on (repeating one block at the bottom of the page)."""
+    lines = [" ".join(c["text"] for c in row if c["text"]) for row in grid]
+    lines = [line for line in lines if line.strip()]
+    if not lines:
+        return [b]
+    return [Block(b.x0, b.y0, b.x1, b.y1, "\n".join(lines), "Text", b.changes + ["Table->Text"])]
+
+
 def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_tokens, gt_body_key, model_dir,
-                   flags: list[str]) -> list[Block]:
+                   flags: list[str], pool: Counter) -> list[Block]:
+    """`pool` holds the page's words from its PDF text layer:
+    without one no table content is replaced, since a ground-truth row is only written into a page's target when
+    its words are printed on that page. Turning a 'table' into text keeps the model's own words, so it needs none."""
     pp = postprocessing(model_dir)
+    # (0) A Table block whose cells the ground truth holds as body text becomes one text block, a line per row.
+    gt_cell_keys = Counter(G.key(c["text"]) for g in gt_grids for row in g for c in row if G.key(c["text"]))
+    converted, conv_plain = [], []
+    for b, txt in zip(blocks, plain):
+        if b.cls == "Table":
+            grid = T.html_to_grid(pp.postprocess_text(b.text, cls="Table", table_format="HTML"))
+            keys = Counter(G.key(c["text"]) for row in grid for c in row if G.key(c["text"]))
+            if table_is_text(keys, gt_cell_keys, gt_body_key):
+                rows = rows_as_text(b, grid)
+                converted.extend(rows)
+                conv_plain.extend(r.text for r in rows)
+                continue
+        converted.append(b)
+        conv_plain.append(txt)
+    blocks, plain = converted, conv_plain
+    if not gt_grids:
+        return blocks
+    if not pool:
+        if any(b.cls == "Table" for b in blocks):
+            flags.append("table_no_text_layer")
+        return blocks
     # (a) Table blocks: replace their content with the ground-truth rows printed on this page.
     for j, b in enumerate(blocks):
         if b.cls != "Table":
@@ -187,13 +290,17 @@ def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_toke
         base_keys = Counter(G.key(c["text"]) for row in base_grid for c in row if G.key(c["text"]))
         if not base_keys:
             continue
-        found = gt_rows_for(base_keys, gt_grids)
+        found = gt_rows_for(base_keys, gt_grids, pool)
         if found is None:
             flags.append("table_unmatched")
             continue
         t, keep = found
         new_grid = slice_rows(gt_grids[t], keep)
         if T.same_grid(base_grid, new_grid):
+            continue
+        floor = max(TABLE_GROUND, grid_grounding(base_grid, pool) - GROUND_SLACK)
+        if grid_grounding(new_grid, pool) < floor:
+            flags.append("table_not_grounded")   # the replacement would add words that are not on the page
             continue
         blocks[j] = b.with_changes("table_content_gt", text=T.grid_to_latex(new_grid))
     # (b) Runs of text blocks made of one table's cells become one Table block.
@@ -206,21 +313,20 @@ def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_toke
         joined = " ".join(G.key(txt) for _, txt in run)
         cell_keys = Counter(k for grid in gt_grids for row in grid for c in row
                             if (k := G.key(c["text"])) and f" {k} " in f" {joined} ")
-        found = gt_rows_for(cell_keys, gt_grids) if len(words) >= 6 else None
-        if found is None:
+        found = gt_rows_for(cell_keys, gt_grids, pool) if len(words) >= 6 else None
+        grid = slice_rows(gt_grids[found[0]], found[1]) if found else None
+        if grid is None or grid_grounding(grid, pool) < TABLE_GROUND:
             out.extend(b for b, _ in run)
         else:
-            t, keep = found
             bs = [b for b, _ in run]
             merged = Block(min(b.x0 for b in bs), min(b.y0 for b in bs), max(b.x1 for b in bs), max(b.y1 for b in bs),
-                           T.grid_to_latex(slice_rows(gt_grids[t], keep)), "Table",
-                           [f"text_as_table({len(bs)} blocks)"])
+                           T.grid_to_latex(grid), "Table", [f"text_as_table({len(bs)} blocks)"])
             out.append(merged)
         run.clear()
 
     for j, b in enumerate(blocks):
         is_cells = False
-        if b.cls in {"Text", "List-item", "Caption"} and gt_grids:
+        if b.cls in {"Text", "List-item", "Caption"} and gt_grids and "Table->Text" not in b.changes:
             words = G.toks(plain[j])
             if len(words) >= 3:
                 cover = max(sum((Counter(words) & tok).values()) / len(words) for tok in gt_cell_tokens)
@@ -236,8 +342,21 @@ def correct_tables(blocks: list[Block], plain: list[str], gt_grids, gt_cell_toke
 
 
 # ---------------------------------------------------------------- driver
+def page_words(work: Path, did: str) -> dict[int, Counter]:
+    """Words of each page's PDF text layer (pages.py writes them), as scoring tokens."""
+    path = work / "data" / "words" / f"{did}.jsonl"
+    if not path.exists():
+        return {}
+    out = {}
+    with open(path) as fh:
+        for line in fh:
+            r = json.loads(line)
+            out[r["page"]] = Counter(t for w in r["words"] for t in G.toks(w[4]))
+    return out
+
+
 def build_doc(pages: list[dict], preds: dict, gt: G.GroundTruth, model_dir: str, tok: Tokenizer,
-              max_length: int) -> list[dict]:
+              max_length: int, words: dict[int, Counter] | None = None) -> list[dict]:
     gt_heads = sorted({G.heading_key(h) for h in gt.headings if G.heading_key(h)})
     gt_body_key = " " + G.key(gt.body_text) + " "
     gt_body_hf = hf_key(gt.body_text)
@@ -257,8 +376,8 @@ def build_doc(pages: list[dict], preds: dict, gt: G.GroundTruth, model_dir: str,
         blocks = doc_blocks[i]
         plain = [plain_text(b, model_dir) for b in blocks]
         relabel_headings(blocks, plain, gt_heads, gt_body_key)
-        if gt_grids:
-            blocks = correct_tables(blocks, plain, gt_grids, gt_cell_tokens, gt_body_key, model_dir, flags)
+        blocks = correct_tables(blocks, plain, gt_grids, gt_cell_tokens, gt_body_key, model_dir, flags,
+                                (words or {}).get(p["page"], Counter()))
         if rec.get("finish_reason") == "length":
             flags.append("base_hit_token_limit")
         if rec["raw"].strip() and not blocks:
@@ -310,7 +429,7 @@ def main() -> None:
             missing.append(did)
             continue
         rows = build_doc(doc_pages, preds, G.load(dataset / m["file_ground_truth"]), args.model_dir, tok,
-                         args.max_length)
+                         args.max_length, page_words(work, did))
         all_rows.extend(rows)
     with open(out / "targets.jsonl", "w") as fh:
         for r in all_rows:

@@ -7,7 +7,8 @@ Every reader is reduced to the same three things before scoring: body words, hea
     each table's cells are scored separately.
 Metrics: text similarity (1 - normalized edit distance over word sequences), word precision/recall/F1 (multiset
 overlap), heading F1 (fuzzy ratio >= 85 after leading numbering is removed), table-cell precision/recall/F1
-(multiset of non-empty cell texts).
+(multiset of non-empty cell texts). Each score is left out for a document whose ground truth has nothing to score:
+body-text scores for one without body text, heading F1 for one without headings, table F1 for one without tables.
 
 Usage:
   python -m parse_finetune.evaluate --dataset DATASET --work WORK --model-dir MODEL_SNAPSHOT \
@@ -86,11 +87,16 @@ def prf(inter: int, n_src: int, n_gt: int) -> tuple[float, float, float]:
 
 def score(gt: dict, src: dict) -> dict:
     g, s = toks(gt["text"]), toks(src["text"])
-    wp, wr, wf = prf(sum((Counter(g) & Counter(s)).values()), len(s), len(g))
     gf, sf = toks(gt["full"]), toks(src["full"])
-    out = {"text_sim": Levenshtein.normalized_similarity(g, s), "word_precision": wp, "word_recall": wr,
-           "word_f1": wf, "word_f1_full": prf(sum((Counter(gf) & Counter(sf)).values()), len(sf), len(gf))[2],
-           "gt_words": len(g), "src_words": len(s)}
+    out = {"gt_words": len(g), "src_words": len(s)}
+    # Like headings and tables, body text is scored only where the ground truth has some: on a document that is all
+    # table, text_sim would give 1.0 to empty output and 0 to a single word, and word_f1 0 whatever the output.
+    if g:
+        wp, wr, wf = prf(sum((Counter(g) & Counter(s)).values()), len(s), len(g))
+        out.update({"text_sim": Levenshtein.normalized_similarity(g, s), "word_precision": wp, "word_recall": wr,
+                    "word_f1": wf})
+    if gf:
+        out["word_f1_full"] = prf(sum((Counter(gf) & Counter(sf)).values()), len(sf), len(gf))[2]
     gh = [k for k in map(heading_key, gt["headings"]) if k]
     sh = [k for k in map(heading_key, src["headings"]) if k]
     if gh:
