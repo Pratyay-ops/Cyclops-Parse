@@ -1,4 +1,6 @@
-# Nvidia-nemotron-Parse-3.5-finetuning
+# Cyclops Parse
+
+*Formerly `Nvidia-nemotron-Parse-3.5-finetuning`.*
 
 Tooling to fine-tune [NVIDIA Nemotron 3.5 Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse) (0.63B) on
 your own documents when your ground truth is a **section tree** (headings, body text, HTML tables), not page
