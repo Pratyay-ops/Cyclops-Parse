@@ -1,0 +1,41 @@
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 420, "htmlLabels": true}}}%%
+flowchart TB
+    subgraph DXR["DOCX route · read from the file"]
+        direction TB
+        DOCX["📝 DOCX"]:::io
+        D1["Native reader<br/>paragraphs · tables · formatting, in body order"]:::rule
+        D2["<b>DOCX heading classifier</b> · gradient-boosted trees<br/>300 trees ≤ 31 leaves · 73 formatting cues<br/>two copies: with and without the page cue · 1.9 MB each"]:::ours
+        D3["Depth rules<br/>numbering → list level → outline level → size → look-alike"]:::rule
+        DOCX --> D1 --> D2 --> D3
+    end
+    subgraph PDFR["PDF route · read page by page, then the whole document"]
+        direction TB
+        PDF["📄 PDF"]:::io
+        R["Render pages · 1664 × 2048"]:::rule
+        subgraph PARSER["<b>Page parser</b> · NVIDIA Nemotron 3.5 Parse, fine-tuned · 630.8M"]
+            direction LR
+            P1["Vision encoder<br/>27 ViT blocks · width 1152<br/>431.2M · frozen"]:::frozen --> P2["Neck<br/>1×1 conv + 1×4 conv<br/>7.7M"]:::tuned --> P3["Text decoder<br/>10 layers · d 1024 · GQA 16/8<br/>189.7M"]:::tuned
+        end
+        B["Blocks per page · box · class · text"]:::io
+        S1["<b>Sentence encoder</b> · multilingual MiniLM-L12 · frozen · 117.7M<br/>12 layers · d 384 · 12 heads · FFN 1536 · mean pooling → 384-d per block"]:::frozen
+        S2["<b>Structure model</b> × 3 seeds, averaged · 0.54M each<br/>20 layout/text cues + 16-d class + 384-d text → MLP → 128-d<br/>2-layer transformer · 4 heads · FFN 256 · windows of 1,024 blocks<br/>role head · merge head · 1-layer heading transformer + parent pointer"]:::ours
+        A["Assembly<br/>open-section stack · joins across pages · numbers out of headings"]:::rule
+        PDF --> R --> P1
+        P3 --> B --> S1 --> S2 --> A
+    end
+    T["🌳 Section tree JSON<br/>nested headings · paragraphs · HTML tables"]:::io
+    L["Gray: frozen weights · blue: NVIDIA weights fine-tuned here · green: trained here · white: rules<br/>every coloured box is stored in the one model.safetensors"]:::legend
+    D3 --> T
+    A --> T
+    DOCX -. "optional: render with LibreOffice" .-> R
+    S2 -. "headings found → page cue" .-> D2
+    T ~~~ L
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef frozen fill:#E5E7EB,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef tuned fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef ours fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef rule fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef legend fill:#FFFFFF,stroke:#FFFFFF,color:#4B5563
+    style PARSER fill:#F0F7FF,stroke:#93C5FD
+    style PDFR fill:#FAFAFA,stroke:#CBD5E1
+    style DXR fill:#FFFBEB,stroke:#FCD34D
