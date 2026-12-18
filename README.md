@@ -29,7 +29,7 @@ flowchart LR
     subgraph PAGE["PDF · page reading · one page at a time · GPU"]
         direction TB
         B["Render page<br/>fit to 1664×2048"]:::step
-        C["<b>Nemotron 3.5 Parse</b><br/>630.8M params · vLLM · BF16"]:::model
+        C["<b>Nemotron 3.5 Parse, fine-tuned</b><br/>630.8M params · vLLM · BF16<br/>layers: see Model architecture"]:::model
         D["DFlash2 drafter<br/>89.3M · 32 draft tokens"]:::aux
         G["Repetition guard<br/>vLLM logits processor"]:::new
         B --> C
@@ -46,6 +46,7 @@ flowchart LR
     end
     J["🌳 Section tree JSON<br/>nested headings · joined paragraphs<br/>merged tables · no running headers"]:::io
     A -- "DOCX" --> K
+    F -. "headings found → page cue" .-> L
     A -- "PDF" --> B
     C --> E
     M --> J
@@ -61,6 +62,117 @@ flowchart LR
 ```
 
 *Rendered: [docs/diagrams/pipeline.svg](docs/diagrams/pipeline.svg)*
+
+## Model architecture
+
+Cyclops Parse is one `model.safetensors`. The map below shows every trained part, which of NVIDIA's weights were fine-tuned here and which stayed frozen, and where the PDF and DOCX routes meet. Parameter counts are read from the file.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 420, "htmlLabels": true}}}%%
+flowchart TB
+    subgraph DXR["DOCX route · read from the file"]
+        direction TB
+        DOCX["📝 DOCX"]:::io
+        D1["Native reader<br/>paragraphs · tables · formatting, in body order"]:::rule
+        D2["<b>DOCX heading classifier</b> · gradient-boosted trees<br/>300 trees ≤ 31 leaves · 73 formatting cues<br/>two copies: with and without the page cue · 1.9 MB each"]:::ours
+        D3["Depth rules<br/>numbering → list level → outline level → size → look-alike"]:::rule
+        DOCX --> D1 --> D2 --> D3
+    end
+    subgraph PDFR["PDF route · read page by page, then the whole document"]
+        direction TB
+        PDF["📄 PDF"]:::io
+        R["Render pages · 1664 × 2048"]:::rule
+        subgraph PARSER["<b>Page parser</b> · NVIDIA Nemotron 3.5 Parse, fine-tuned · 630.8M"]
+            direction LR
+            P1["Vision encoder<br/>27 ViT blocks · width 1152<br/>431.2M · frozen"]:::frozen --> P2["Neck<br/>1×1 conv + 1×4 conv<br/>7.7M"]:::tuned --> P3["Text decoder<br/>10 layers · d 1024 · GQA 16/8<br/>189.7M"]:::tuned
+        end
+        B["Blocks per page · box · class · text"]:::io
+        S1["<b>Sentence encoder</b> · multilingual MiniLM-L12 · frozen · 117.7M<br/>12 layers · d 384 · 12 heads · FFN 1536 · mean pooling → 384-d per block"]:::frozen
+        S2["<b>Structure model</b> × 3 seeds, averaged · 0.54M each<br/>20 layout/text cues + 16-d class + 384-d text → MLP → 128-d<br/>2-layer transformer · 4 heads · FFN 256 · windows of 1,024 blocks<br/>role head · merge head · 1-layer heading transformer + parent pointer"]:::ours
+        A["Assembly<br/>open-section stack · joins across pages · numbers out of headings"]:::rule
+        PDF --> R --> P1
+        P3 --> B --> S1 --> S2 --> A
+    end
+    T["🌳 Section tree JSON<br/>nested headings · paragraphs · HTML tables"]:::io
+    L["Gray: frozen weights · blue: NVIDIA weights fine-tuned here · green: trained here · white: rules<br/>every coloured box is stored in the one model.safetensors"]:::legend
+    D3 --> T
+    A --> T
+    DOCX -. "optional: render with LibreOffice" .-> R
+    S2 -. "headings found → page cue" .-> D2
+    T ~~~ L
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef frozen fill:#E5E7EB,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef tuned fill:#DBEAFE,stroke:#1D4ED8,stroke-width:2px,color:#1E3A8A
+    classDef ours fill:#DCFCE7,stroke:#15803D,stroke-width:2px,color:#14532D
+    classDef rule fill:#FFFFFF,stroke:#9CA3AF,color:#1F2937
+    classDef legend fill:#FFFFFF,stroke:#FFFFFF,color:#4B5563
+    style PARSER fill:#F0F7FF,stroke:#93C5FD
+    style PDFR fill:#FAFAFA,stroke:#CBD5E1
+    style DXR fill:#FFFBEB,stroke:#FCD34D
+```
+
+*Rendered: [docs/diagrams/architecture.svg](docs/diagrams/architecture.svg)*
+
+**Inside the page parser.** Nemotron 3.5 Parse is a vision encoder and a text decoder joined by a small neck. The page enters the decoder as a prefix of visual tokens, so the decoder uses causal self-attention only (no cross-attention). Fine-tuning here froze the vision encoder and trained the neck and the decoder; the released weights are 70% of the way from NVIDIA's to the fine-tuned ones. Shapes and layer counts are taken from the checkpoint (`config.json` and the tensor shapes).
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 520, "htmlLabels": true}}}%%
+flowchart TB
+    IMG["📄 Page image · fitted to 1664 × 2048 px<br/>cut into 16 × 16 patches: up to 104 × 128 = 13,312 patches of 768 values"]:::io
+    subgraph VE["Vision encoder · C-RADIOv4-SO400M (ViT-So400m/16) · 431.2M parameters · frozen during fine-tuning"]
+        direction TB
+        PE["Patch embedding · Linear 768 → 1152<br/>+ 10 class/register tokens + 2D position embedding (up to 2048 px)"]:::frozen
+        subgraph VB["× 27 transformer blocks · width 1152"]
+            direction LR
+            v1["LayerNorm"]:::frozensub --> v2["Self-attention<br/>16 heads × 72<br/>QKV 1152→3456"]:::frozensub --> v3["+ residual"]:::frozensub --> v4["LayerNorm"]:::frozensub --> v5["MLP<br/>1152→4304→1152<br/>GELU"]:::frozensub --> v6["+ residual"]:::frozensub
+        end
+        PE --> VB
+    end
+    subgraph NK["Neck · 7.7M parameters · fine-tuned"]
+        direction LR
+        n1["Patch features<br/>Conv1d 1×1: 1152 → 1024<br/>LayerNorm"]:::tuned --> n2["Conv2d 1×4, stride 4<br/>4 side-by-side patches → 1 token<br/>13,312 → 3,328 tokens · LayerNorm"]:::tuned
+        n3["2 summary tokens (2 × 1152)<br/>Linear 2304 → 1024 · LayerNorm<br/>→ 1 summary token"]:::tuned
+    end
+    PFX["Visual prefix · 3,328 + 1 tokens of 1024-d, then the prompt and the tokens generated so far"]:::io
+    subgraph DEC["Text decoder · mBART-style, causal · 115.5M in layers + 74.3M tied embedding · fine-tuned"]
+        direction TB
+        EMB["Token embedding 72,512 × 1024, scaled by √1024 · LayerNorm<br/>no position embeddings: order comes from the causal mask, layout from the visual prefix"]:::tuned
+        subgraph DL["× 10 decoder layers · d_model 1024"]
+            direction LR
+            a1["LayerNorm"]:::tunedsub --> a2["Grouped-query self-attention<br/>causal · 16 query / 8 key-value heads<br/>head dim 64 · K, V 1024→512"]:::tunedsub --> a3["+ residual"]:::tunedsub --> a4["LayerNorm"]:::tunedsub --> a5["Feed-forward<br/>1024→4096→1024<br/>GELU"]:::tunedsub --> a6["+ residual"]:::tunedsub
+        end
+        FN["Final LayerNorm"]:::tuned
+        LM["Output head · tied to the token embedding · 72,512 tokens<br/>text · &lt;x_…&gt;&lt;y_…&gt; box coordinates · &lt;class_…&gt; block classes"]:::tuned
+        EMB --> DL --> FN --> LM
+    end
+    OUT["Blocks · &lt;x&gt;&lt;y&gt; text &lt;x&gt;&lt;y&gt;&lt;class_…&gt; · in reading order"]:::io
+    XH["Extra head · Linear 1024 → 1024 ×2 · 2.1M<br/>in NVIDIA's checkpoint, not used when decoding"]:::aux
+    DR["DFlash2 drafter · 89.3M · separate folder, optional<br/>3 layers · d 1024 · 16 / 8 heads · SiLU FFN 4096<br/>drafts up to 32 tokens from the decoder's hidden states; the decoder verifies them"]:::aux
+    IMG --> VE
+    VB -- "patch features" --> n1
+    VB -- "summary tokens" --> n3
+    n2 --> PFX
+    n3 --> PFX
+    PFX --> EMB
+    LM --> OUT
+    DR -. "speculative decoding" .-> DL
+    XH ~~~ DL
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef frozen fill:#E5E7EB,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef frozensub fill:#F3F4F6,stroke:#9CA3AF,color:#1F2937
+    classDef tuned fill:#DBEAFE,stroke:#1D4ED8,stroke-width:1.5px,color:#1E3A8A
+    classDef tunedsub fill:#EFF6FF,stroke:#60A5FA,color:#1E3A8A
+    classDef aux fill:#FFFFFF,stroke:#A5B4FC,stroke-dasharray: 4 3,color:#312E81
+    style VE fill:#F9FAFB,stroke:#9CA3AF
+    style VB fill:#FFFFFF,stroke:#D1D5DB
+    style NK fill:#F0F7FF,stroke:#93C5FD
+    style DEC fill:#F0F7FF,stroke:#93C5FD
+    style DL fill:#FFFFFF,stroke:#BFDBFE
+```
+
+*Rendered: [docs/diagrams/parser_layers.svg](docs/diagrams/parser_layers.svg)*
+
+The structure model's own layers are drawn under *Document structure model* and the DOCX classifier's cues under *DOCX reader*.
 
 ## Using the released pipeline
 

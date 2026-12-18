@@ -1,0 +1,52 @@
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Helvetica, Arial, sans-serif", "fontSize": "15px", "lineColor": "#5B6B83", "primaryTextColor": "#1F2937"}, "flowchart": {"wrappingWidth": 520, "htmlLabels": true}}}%%
+flowchart TB
+    IMG["📄 Page image · fitted to 1664 × 2048 px<br/>cut into 16 × 16 patches: up to 104 × 128 = 13,312 patches of 768 values"]:::io
+    subgraph VE["Vision encoder · C-RADIOv4-SO400M (ViT-So400m/16) · 431.2M parameters · frozen during fine-tuning"]
+        direction TB
+        PE["Patch embedding · Linear 768 → 1152<br/>+ 10 class/register tokens + 2D position embedding (up to 2048 px)"]:::frozen
+        subgraph VB["× 27 transformer blocks · width 1152"]
+            direction LR
+            v1["LayerNorm"]:::frozensub --> v2["Self-attention<br/>16 heads × 72<br/>QKV 1152→3456"]:::frozensub --> v3["+ residual"]:::frozensub --> v4["LayerNorm"]:::frozensub --> v5["MLP<br/>1152→4304→1152<br/>GELU"]:::frozensub --> v6["+ residual"]:::frozensub
+        end
+        PE --> VB
+    end
+    subgraph NK["Neck · 7.7M parameters · fine-tuned"]
+        direction LR
+        n1["Patch features<br/>Conv1d 1×1: 1152 → 1024<br/>LayerNorm"]:::tuned --> n2["Conv2d 1×4, stride 4<br/>4 side-by-side patches → 1 token<br/>13,312 → 3,328 tokens · LayerNorm"]:::tuned
+        n3["2 summary tokens (2 × 1152)<br/>Linear 2304 → 1024 · LayerNorm<br/>→ 1 summary token"]:::tuned
+    end
+    PFX["Visual prefix · 3,328 + 1 tokens of 1024-d, then the prompt and the tokens generated so far"]:::io
+    subgraph DEC["Text decoder · mBART-style, causal · 115.5M in layers + 74.3M tied embedding · fine-tuned"]
+        direction TB
+        EMB["Token embedding 72,512 × 1024, scaled by √1024 · LayerNorm<br/>no position embeddings: order comes from the causal mask, layout from the visual prefix"]:::tuned
+        subgraph DL["× 10 decoder layers · d_model 1024"]
+            direction LR
+            a1["LayerNorm"]:::tunedsub --> a2["Grouped-query self-attention<br/>causal · 16 query / 8 key-value heads<br/>head dim 64 · K, V 1024→512"]:::tunedsub --> a3["+ residual"]:::tunedsub --> a4["LayerNorm"]:::tunedsub --> a5["Feed-forward<br/>1024→4096→1024<br/>GELU"]:::tunedsub --> a6["+ residual"]:::tunedsub
+        end
+        FN["Final LayerNorm"]:::tuned
+        LM["Output head · tied to the token embedding · 72,512 tokens<br/>text · &lt;x_…&gt;&lt;y_…&gt; box coordinates · &lt;class_…&gt; block classes"]:::tuned
+        EMB --> DL --> FN --> LM
+    end
+    OUT["Blocks · &lt;x&gt;&lt;y&gt; text &lt;x&gt;&lt;y&gt;&lt;class_…&gt; · in reading order"]:::io
+    XH["Extra head · Linear 1024 → 1024 ×2 · 2.1M<br/>in NVIDIA's checkpoint, not used when decoding"]:::aux
+    DR["DFlash2 drafter · 89.3M · separate folder, optional<br/>3 layers · d 1024 · 16 / 8 heads · SiLU FFN 4096<br/>drafts up to 32 tokens from the decoder's hidden states; the decoder verifies them"]:::aux
+    IMG --> VE
+    VB -- "patch features" --> n1
+    VB -- "summary tokens" --> n3
+    n2 --> PFX
+    n3 --> PFX
+    PFX --> EMB
+    LM --> OUT
+    DR -. "speculative decoding" .-> DL
+    XH ~~~ DL
+    classDef io fill:#F3F4F6,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef frozen fill:#E5E7EB,stroke:#6B7280,stroke-width:1.5px,color:#111827
+    classDef frozensub fill:#F3F4F6,stroke:#9CA3AF,color:#1F2937
+    classDef tuned fill:#DBEAFE,stroke:#1D4ED8,stroke-width:1.5px,color:#1E3A8A
+    classDef tunedsub fill:#EFF6FF,stroke:#60A5FA,color:#1E3A8A
+    classDef aux fill:#FFFFFF,stroke:#A5B4FC,stroke-dasharray: 4 3,color:#312E81
+    style VE fill:#F9FAFB,stroke:#9CA3AF
+    style VB fill:#FFFFFF,stroke:#D1D5DB
+    style NK fill:#F0F7FF,stroke:#93C5FD
+    style DEC fill:#F0F7FF,stroke:#93C5FD
+    style DL fill:#FFFFFF,stroke:#BFDBFE
